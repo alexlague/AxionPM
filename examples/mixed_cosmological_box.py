@@ -25,25 +25,29 @@ from nyx_pm.demo_tools import make_species_painter, mixed_gaussian_random_field_
 
 cosmo = pm.Cosmology(Omega_m=0.3, Omega_L=0.7, h=0.7)
 fdm = pm.FuzzyDarkMatter(mass_eV=1e-25, Omega_fdm=0.06)      # 20% of the dark matter is FDM
-box_size = 20.0                                              # Mpc; the mesh must resolve k_J
-n_mesh = 64                                                  # 64^3 CDM + 64^3 FDM particles
+box_size = 20.0                                              # Mpc; the FDM particles must resolve k_J
+n_particles = 64                                             # 64^3 CDM + 64^3 FDM particles
+n_mesh = 64                                                  # gravity mesh; may be finer than the particles
 z_start = 50.0
 output_z = [10.0, 3.0, 1.0]
 
 a_start = 1 / (1 + z_start)
 print(f"k_J = {pm.jeans_wavenumber(a_start, cosmo, fdm):.2f} /Mpc at z = {z_start:g}, "
       f"{pm.jeans_wavenumber(1 / (1 + output_z[-1]), cosmo, fdm):.2f} /Mpc at z = {output_z[-1]:g}; "
-      f"mesh Nyquist = {np.pi * n_mesh / box_size:.1f} /Mpc")
+      f"particle Nyquist = {np.pi * n_particles / box_size:.1f} /Mpc")
 
 t0 = time.time()
-x_c, u_c, x_f, u_f = mixed_gaussian_random_field_ics(a_start, box_size, n_mesh, cosmo, fdm, seed=3)
+x_c, u_c, x_f, u_f = mixed_gaussian_random_field_ics(a_start, box_size, n_particles, cosmo, fdm, seed=3)
 print(f"initial conditions: {time.time() - t0:.0f} s")
 
 paint = make_species_painter(box_size, n_mesh)
+# The quantum pressure gets its own mesh, one cell per FDM particle spacing (the
+# default), whatever n_mesh is; describe_meshes() prints both meshes.
 sim = pm.MixedCDMFDMIntegrator(box_size, n_mesh, cosmo, fdm, paint, verbose=False)
 m_c = sim.particle_mass(sim.Omega_cdm, len(x_c))
 m_f = sim.particle_mass(sim.Omega_fdm, len(x_f))
 state = sim.initialize(x_c, u_c, x_f, u_f, paint(x_c, m_c), paint(x_f, m_f), a_start)
+print(sim.describe_meshes(len(x_f), a_start))
 
 
 def snapshot(s):
@@ -65,7 +69,7 @@ state = sim.evolve(state, a_final=1 / (1 + output_z[-1]),
 # ---------------------------------------------------------------------------
 fig = plt.figure(figsize=(14, 4.4))
 a_final, rho_c, rho_f = snapshots[-1]
-slab = slice(0, n_mesh // 8)
+slab = slice(0, n_mesh // 8)                       # a 2.5 Mpc thick slab
 for i, (rho, name) in enumerate([(rho_c, "CDM"), (rho_f, "FDM")]):
     ax = fig.add_subplot(1, 3, i + 1)
     projected = rho[:, :, slab].mean(axis=2) / rho.mean()
@@ -97,7 +101,8 @@ ax.set_title("FDM / CDM power per k-shell (lines: linear theory, dotted: $k_J$)"
 ax.legend(fontsize=8, loc="lower left")
 
 fig.suptitle(f"Mixed CDM + FDM: m = {fdm.mass_eV:g} eV, $\\Omega_{{fdm}}$ = {fdm.Omega_fdm}, "
-             f"box {box_size:g} Mpc, {n_mesh}$^3$ + {n_mesh}$^3$ particles, {state.step} steps", fontsize=11)
+             f"box {box_size:g} Mpc, {n_particles}$^3$ + {n_particles}$^3$ particles, "
+             f"{n_mesh}$^3$ gravity mesh, {state.step} steps", fontsize=11)
 fig.tight_layout()
 fig.savefig("mixed_cosmological_box.png", dpi=130)
 print("figure written to mixed_cosmological_box.png")

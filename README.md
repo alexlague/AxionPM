@@ -174,6 +174,13 @@ state = sim.initialize(x_cdm, u_cdm, x_fdm, u_fdm,
 state = sim.evolve(state, a_final=0.5)
 ```
 
+`n_mesh` is the **gravity** mesh. The quantum pressure lives on its own mesh, by default one
+cell per FDM particle spacing (`n_quantum_mesh`, see [Two meshes](#two-meshes-gravity-and-quantum-pressure)),
+so you can refine the gravity mesh without touching the FDM pressure. With `verbose=True`,
+`initialize` prints both meshes, the kernel radius in particle spacings and k_J times the
+pressure resolution (the larger of the quantum cell and the FDM particle spacing);
+`sim.describe_meshes(len(x_fdm), a)` returns the same summary.
+
 `state` is a `MixedSimulationState` with `cdm_positions`, `cdm_velocities`, `cdm_gravity`,
 `fdm_positions`, `fdm_velocities`, `fdm_gravity`, `fdm_quantum` (−∇Q at the FDM particles),
 `a`, `time` and `step`. The two species may have different numbers of particles. For a
@@ -200,13 +207,15 @@ The Nyx step with the gas replaced by FDM (`MixedCDMFDMIntegrator.advance`):
 
 ### How the quantum force is computed (VN16 Sec. II.A) — `quantum_pressure.py`
 
-1. **Kernel density** (Eq. 9): each FDM particle is smoothed with the cubic-spline kernel W
-   (Eq. 15) of radius h = 3.5 Δx (the paper's cosmological value; `kernel_cells` changes it).
-   This is *not* the CIC density used for gravity. Q needs second derivatives of √ρ, which
-   are far too noisy with CIC.
-2. **Quantum potential** on the mesh (Eqs. 5, 18) with the 7-point Laplacian of √ρ.
+1. **Kernel density** (Eq. 9) on the quantum mesh (cell Δx_Q): each FDM particle is smoothed
+   with the cubic-spline kernel W (Eq. 15) of radius h = 3.5 Δx_Q (the paper's cosmological
+   value; `kernel_cells` changes it). With the default quantum mesh, Δx_Q is the FDM particle
+   spacing, so h = 3.5 particle spacings and each kernel holds ~180 particles. This is *not*
+   the CIC density used for gravity. Q needs second derivatives of √ρ, which are far too noisy
+   with CIC.
+2. **Quantum potential** on the quantum mesh (Eqs. 5, 18) with the 7-point Laplacian of √ρ.
 3. **Force** (Eq. 14): Q is convolved with the kernel gradient,
-   `g_Q(q_i) = Δx³ Σ_n Q_n ∇W(x_n − q_i)`.
+   `g_Q(q_i) = Δx_Q³ Σ_n Q_n ∇W(x_n − q_i)`.
 
 The point of this construction is that the force is the exact derivative of a discrete
 quantum energy K_ρ with respect to the particle positions. So (at fixed a, without gravity)
@@ -217,6 +226,80 @@ The kernel deposit and the kernel-gradient force are implemented here in numba. 
 use exactly the same kernel for the energy to be conserved, and the force step is not a
 painting operation that a library would provide. Both run on all threads; the deposit uses
 the conflict-free scheme of `deposit.py`, described under [Performance](#performance).
+
+### Two meshes: gravity and quantum pressure
+
+The paper's code always had one particle per cell, so "3.5 cells" and "3.5 particle
+spacings" were the same thing. Here they are not: gravity uses the `n_mesh` mesh, and the
+quantum pressure uses a separate **quantum mesh** with `n_quantum_mesh` cells per side.
+
+```python
+sim = pm.MixedCDMFDMIntegrator(box_size, n_mesh, cosmo, fdm, paint)                 # default
+sim = pm.MixedCDMFDMIntegrator(box_size, n_mesh, cosmo, fdm, paint, n_quantum_mesh=n_mesh)
+#     ^ the quantum pressure on the gravity mesh, as in nyx_pm v4 and earlier
+```
+
+- **Default:** `n_quantum_mesh = round(N_fdm^(1/3))`, one cell per FDM particle spacing,
+  fixed by `initialize` when it sees the FDM particles. With N_fdm = n_mesh³ this is the
+  gravity mesh, and results are **bit-for-bit identical** to v4.
+- **Why it matters.** The kernel density is a sum over particles. A kernel 3.5 cells wide on
+  a mesh twice as fine as the particle spacing is only 1.75 spacings wide and holds ~22
+  particles instead of ~180. Its noise is amplified by the second derivatives in Q, and the
+  spurious pressure slows FDM growth on *all* scales. In a 32³ + 32³ run on a 64³ mesh
+  (20 Mpc, 10⁻²⁵ eV), P_fdm/P_cdm at k = 2π/L came out 3.2% below linear theory at z = 10
+  (one particle per cell: +0.5%; two meshes: +0.65%), and the rms quantum
+  force was 1.7× (z = 10) to 7× (z = 1) larger than in the correct runs. The integrator warns when the kernel spans fewer than 3 particle
+  spacings (`MIN_KERNEL_PARTICLE_SPACINGS`).
+- **Time steps.** The particle limits (Eq. 17 and gΔt² < Δx) use the gravity cell, the
+  finest scale on which the particles feel forces. The quantum time step uses ω_max of the
+  quantum operator, i.e. of the quantum mesh.
+- **Why it is consistent.** Each force stays exact on its own mesh: the quantum force is
+  still the gradient of the discrete quantum energy K_ρ on the quantum mesh (energy
+  conservation does not involve the gravity mesh), and gravity still has zero self-force and
+  conserves momentum. A quantum mesh finer than the particle spacing gains nothing, because
+  the particles cannot carry density modes beyond their own Nyquist wavenumber anyway.
+- **Cost.** The kernel deposit and force dominate a mixed step. Their cost depends on N_fdm
+  and on the kernel in particle spacings, not on n_mesh. A 64³ gravity mesh with 32³ + 32³
+  particles costs about the same as the 32³ run. Keeping the quantum pressure on the 64³ mesh
+  with a 7-cell kernel (the other way to make it right) costs 3.3× more.
+
+What we checked (32³ + 32³ particles, 20 Mpc, 10⁻²⁵ eV, Ω_fdm = 0.06, z = 50 → 1; all runs
+share their ICs):
+
+| | P_fdm/P_cdm at k = 0.31 Mpc⁻¹, z = 10 / 3 / 1 | rms g_Q / rms g, z = 10 | time |
+|---|---|---|---|
+| Linear theory | 0.921 / 0.962 / 0.977 | | |
+| 32³ mesh for both (one particle per cell) | 0.926 / 0.968 / 0.984 | 0.084 | 42 s |
+| 64³ mesh for both (v4 behaviour) | 0.892 / 0.935 / 0.952 | 0.176 | 36 s |
+| **64³ gravity + 32³ quantum mesh (default)** | **0.927 / 0.971 / 0.988** | **0.105** | **46 s** |
+| 64³ mesh for both, 7-cell kernel | 0.927 / 0.971 / 0.988 | 0.108 | 150 s |
+
+Things to keep in mind:
+
+- **Gravity resolved more finely than pressure.** With a finer gravity mesh, the FDM feels
+  gravity on scales where its pressure is already smoothed away by the kernel. Like warm
+  dark matter, whose suppressed small-scale power makes simulations prone to artificial
+  fragmentation of filaments when the force resolution is much finer than the particle
+  spacing, such FDM could in principle clump spuriously. We compared the default with the
+  run that has the same gravity mesh and the same kernel radius in Mpc but a single 64³ mesh
+  (last row). The FDM band power at k = 2–5 Mpc⁻¹ agrees to within 9% at z = 10 (where
+  P_fdm/P_cdm there is only ~0.1), 5% at z = 3 and 1% at z = 1. Friends-of-friends group
+  counts agree too (FDM groups with ≥ 10/20/50/100 particles at z = 1: 39/22/10/5 vs
+  38/23/10/4). So the second mesh adds no clumping of its own. What sets FDM small-scale power
+  is the pressure resolution, which only more FDM particles improve (see the resolution
+  notes below).
+- **Lattice alignment.** For an unperturbed lattice with one particle per quantum cell, the
+  kernel density is uniform to round-off for any offset (every mesh point sees the same
+  neighbourhood). For a perturbed lattice the alignment matters a little: the linear quantum
+  force on a plane wave is ~2% stronger with particles between quantum-mesh points
+  (`lattice_offset=0.0`) than on them (0.5), with a sub-percent non-sinusoidal residual. That
+  is small next to the kernel's own smoothing (4% at kΔx_Q = 0.2). `axioncamb_ics` and
+  `mixed_gaussian_random_field_ics` start between mesh points, which also keeps the
+  particles off the gravity-mesh points when n_mesh is a multiple of the particles per side.
+- **Pressure resolution is fixed.** The quantum mesh does not refine in halos. That was
+  already so with one mesh. It matters only if the de Broglie wavelength inside halos
+  approaches the particle spacing.
+- `examples/two_mesh_comparison.py` reruns this comparison and draws `two_mesh_comparison.png`.
 
 ### Choices made where the paper is silent or inconsistent
 
@@ -238,15 +321,16 @@ the conflict-free scheme of `deposit.py`, described under [Performance](#perform
 
 ### Resolution: what the method can and cannot do
 
-- **Mesh resolution.** The kernel smooths over σ_W ≈ 0.27 h ≈ 0.96 Δx. That weakens the
-  quantum force on a wave of wavenumber k by about exp(−k² σ_W²): 4% at kΔx = 0.2, 15% at 0.4,
-  30% at 0.6. Too little pressure means too little FDM suppression. In the 3D example
-  (Δx = 0.31 Mpc, k_J Δx ≈ 0.38 at z = 10), P_fdm/P_cdm at z = 10 follows linear theory to
-  within 1% for kΔx ≤ 0.14. It is 5–25% too high (3–12% in δ) for kΔx = 0.2–0.6, and
-  linear theory with the kernel factor included accounts for most of that. For
-  percent-level FDM power near the Jeans scale, aim for **k_J Δx ≲ 0.2** at the redshifts you
-  care about. With k_J from z = 10 to 0, that means Δx ≲ 0.1–0.17 Mpc for 10⁻²⁵ eV and
-  Δx ≲ 0.3–0.5 Mpc for 10⁻²⁶ eV.
+- **Pressure resolution.** Δx_Q below is the quantum-mesh cell, by default the FDM particle
+  spacing L/N_fdm^(1/3); a finer *gravity* mesh does not change it. The kernel smooths over
+  σ_W ≈ 0.27 h ≈ 0.96 Δx_Q. That weakens the quantum force on a wave of wavenumber k by about
+  exp(−k² σ_W²): 4% at kΔx_Q = 0.2, 15% at 0.4, 30% at 0.6. Too little pressure means too
+  little FDM suppression. In the 3D example (Δx_Q = 0.31 Mpc, k_J Δx_Q ≈ 0.38 at z = 10),
+  P_fdm/P_cdm at z = 10 follows linear theory to within 1% for kΔx_Q ≤ 0.14. It is 5–25% too
+  high (3–12% in δ) for kΔx_Q = 0.2–0.6, and linear theory with the kernel factor included
+  accounts for most of that. For percent-level FDM power near the Jeans scale, aim for
+  **k_J Δx_Q ≲ 0.2** at the redshifts you care about. With k_J from z = 10 to 0, that means an
+  FDM particle spacing ≲ 0.1–0.17 Mpc for 10⁻²⁵ eV and ≲ 0.3–0.5 Mpc for 10⁻²⁶ eV.
 - **Particles starting on mesh points.** With one particle per cell sitting exactly on a mesh
   point (Nyx/MUSIC-style ICs), cloud-in-cell responds to a small displacement differently
   depending on its sign. That leaks a little large-scale power to small scales. It is
@@ -430,7 +514,7 @@ force, not of the initial conditions. For nyx_pm, therefore, **start late (z ≈
 
 ## Validation
 
-Run `python -m pytest` (about 3.5 minutes on 2 cores). For the CDM-only code the tests
+Run `python -m pytest` (about 5 minutes on 2 cores). For the CDM-only code the tests
 check:
 
 - **Poisson solver**: a cosine density gives the analytic discrete potential and gradient to
@@ -460,6 +544,19 @@ For the FDM / mixed code (`tests/test_quantum_pressure.py`, `tests/test_mixed_in
   step, to 1e-9 Mpc.
 - **Weights**: densities painted with the wrong particle masses are rejected.
 - **Pure FDM** (Ω_fdm = Ω_m, no CDM particles): a plane wave matches linear theory to 3%.
+- **Lattice alignment:** the wave packet (width and energy) is tested with particles on and
+  between the mesh points. The linear quantum force on a plane wave matches the discrete
+  prediction (k L(k) W(k)², with L the 7-point Laplacian and W the kernel transform) to < 3%
+  for lattice offsets 0, ¼ and ½, with a non-sinusoidal residual < 2%.
+- **Two meshes** (gravity mesh 2× finer than the particles):
+  - plane waves below and above the Jeans scale follow linear theory as well as with one
+    particle per cell, for both lattice alignments (FDM errors 1.3% and 3.0% of δ_cdm above
+    the Jeans scale; 4.7% with the quantum pressure on the gravity mesh);
+  - the 32³ + 32³ run on a 64³ mesh keeps P_fdm/P_cdm at k = 2π/L on linear theory at
+    z = 10 to < 1.5% (measured +0.65%; the v4 behaviour gives −3.2% and fails);
+  - the default quantum mesh follows the FDM particles whatever n_mesh is, sets the quantum
+    time step, gives the same answer as an explicit `n_quantum_mesh`, and a too-narrow
+    kernel triggers a warning.
 
 For the axionCAMB initial conditions (`tests/test_axioncamb_ics.py`). The tests that run
 axionCAMB are skipped unless `NYX_PM_AXIONCAMB` holds the path of the executable:
@@ -515,6 +612,12 @@ Examples (run from this folder):
     applies there, and these late-time results have not been checked for convergence with
     resolution.
 
+  The script sets the particles per side (`n_particles`) and the gravity mesh (`n_mesh`)
+  separately; the quantum mesh follows the particles.
+- `examples/two_mesh_comparison.py` — 32³ + 32³ particles with a 32³ mesh, a 64³ mesh for
+  both forces (v4 behaviour) and a 64³ gravity mesh with a 32³ quantum mesh (the default),
+  against linear theory (`two_mesh_comparison.png`, ~2–3 min on 2 cores).
+
 ### What to expect from the pancake test
 
 The phase-space agreement is excellent, but the position error peaks at a few % of the
@@ -540,7 +643,7 @@ nyx_pm/
   integrator.py     NyxSingleLevelIntegrator (the step and the main loop), SimulationState
   fdm.py            FuzzyDarkMatter parameters, Jeans scale, linear mixed CDM+FDM theory
   quantum_pressure.py  kernel density, quantum potential, quantum force, K_rho, quantum Δt
-  mixed_integrator.py  MixedCDMFDMIntegrator, MixedSimulationState
+  mixed_integrator.py  MixedCDMFDMIntegrator (gravity mesh + quantum mesh), MixedSimulationState
   axioncamb.py      run axionCAMB from your ini file; read its transfer functions
   ics_axioncamb.py  axioncamb_ics: 1LPT / 2LPT mixed CDM + FDM initial conditions
   deposit.py        conflict-free multithreaded deposits; cic_paint (the CIC painter)
@@ -548,7 +651,7 @@ nyx_pm/
   diagnostics.py    self_force_test
   demo_tools.py     painter wrappers, pancake, plane waves, toy 3D ICs (CDM and mixed), P(k)
 examples/           manual_loop.py, zeldovich_pancake.py, cosmological_box.py,
-                    mixed_linear_modes.py, mixed_cosmological_box.py,
+                    mixed_linear_modes.py, mixed_cosmological_box.py, two_mesh_comparison.py,
                     axioncamb_ics_comparison.py, axioncamb_example.ini
 tests/              pytest suite
 ```
@@ -607,14 +710,16 @@ previous version of the code, and the outputs of both versions agree to 3e-14 re
 | **Full mixed step** | **10.5 s** | **4.8 s** |
 
 The FDM quantum force dominates. Each FDM particle touches ~180 cells (a sphere of radius
-3.5 Δx) in the deposit and again in the gather, about 2 µs of CPU time per particle for each.
-The cost therefore scales as N_fdm × kernel_cells³.
+3.5 Δx_Q) in the deposit and again in the gather, about 2 µs of CPU time per particle for each.
+The cost therefore scales as N_fdm × kernel_cells³ and does not depend on the gravity mesh
+(the quantum mesh has its own size).
 
 **Larger runs (extrapolated, not measured).** Per-particle costs measured here imply roughly
 600 CPU-seconds per step for 512³ + 512³ particles, i.e. ~8 s per step on 80 cores with
 perfect scaling. Allow 10–15 s, since memory bandwidth limits real scaling. That gives about
 1–2 hours from z = 50 to z = 1 when the scale factor sets the step (~350–500 steps). When the
-quantum time step sets it (fine meshes, e.g. a 20 Mpc box at 512³: ~3,000 steps), expect
+quantum time step sets it (fine quantum meshes, i.e. many FDM particles, e.g. a 20 Mpc box
+at 512³: ~3,000 steps), expect
 about half a day. These figures assume one shared-memory machine: nyx_pm uses threads, not MPI.
 
 ### Memory

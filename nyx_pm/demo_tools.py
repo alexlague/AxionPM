@@ -148,7 +148,7 @@ def _zeldovich_displacement(delta_k, k_vectors, n):
     k2 = kx**2 + ky**2 + kz**2
     inv_k2 = np.zeros_like(k2)
     inv_k2[k2 > 0] = 1.0 / k2[k2 > 0]
-    return np.stack([np.fft.irfftn(1j * kc * delta_k * inv_k2, s=(n, n, n)).ravel()
+    return np.stack([np.fft.irfftn(1j * kc * delta_k * inv_k2, s=(n, n, n), axes=(0, 1, 2)).ravel()
                      for kc in (kx, ky, kz)], axis=1)
 
 

@@ -38,13 +38,35 @@ The step (compare with integrator.py, which is the CDM-only version)
 
 Each species therefore follows the same kick-drift-kick scheme as in Nyx; the
 FDM simply has one more force.
+
+Two meshes: one for gravity, one for the quantum pressure
+---------------------------------------------------------
+Gravity uses the simulation mesh (n_mesh cells per side). The quantum pressure
+uses its own *quantum mesh*, by default with one cell per FDM particle
+spacing (n_quantum_mesh = N_fdm^(1/3)). The kernel radius is set in cells of
+the quantum mesh, so by default it is 3.5 FDM particle spacings, as in the
+paper (whose mesh always had one particle per cell). Tying the kernel to the
+particles rather than to the gravity mesh matters: the kernel density is a sum
+over particles, so a kernel that holds too few particles is noisy, and the
+noise is amplified by the second derivatives in Q. With n_mesh = 2 N_fdm^(1/3)
+and the kernel tied to the gravity mesh, the kernel held only ~22 particles
+instead of ~180, and the spurious pressure suppressed FDM growth even on large
+scales.
+
+Each force stays self-consistent on its own mesh: the quantum force is still
+the exact gradient of the discrete quantum energy on the quantum mesh, and
+gravity still conserves momentum on the gravity mesh. A quantum mesh finer
+than the particle spacing gains nothing, because the particles cannot carry
+density modes beyond their own Nyquist wavenumber anyway.
 """
 
+import warnings
 from dataclasses import dataclass
 
 import numpy as np
 
 from .cosmology import advance_scale_factor, cosmic_time, time_between
+from .fdm import jeans_wavenumber
 from .gravity import GravitySolver
 from .integrator import evolve_until
 from .interpolation import interpolate_to_particles
@@ -54,6 +76,16 @@ from .quantum_pressure import (DEFAULT_KERNEL_CELLS, max_quantum_frequency, quan
                                quantum_timestep)
 from .timestep import timestep_particles, timestep_scale_factor
 from .units import critical_density
+
+# Below this kernel radius, in FDM particle spacings, the kernel density gets
+# noisy enough to bias the quantum force. The paper uses 3.5 (and 4 for its
+# soliton tests); at 1.75 we measured FDM growth suppressed on all scales.
+MIN_KERNEL_PARTICLE_SPACINGS = 3.0
+
+
+def particles_per_side(n_particles):
+    """Particles per dimension of a cubic lattice of n_particles (rounded if not a cube)."""
+    return int(round(n_particles ** (1.0 / 3.0)))
 
 
 @dataclass
@@ -92,7 +124,7 @@ class MixedCDMFDMIntegrator:
     box_size : float
         Comoving box side length in Mpc.
     n_mesh : int
-        Cells per dimension of the mesh (used for gravity and quantum pressure).
+        Cells per dimension of the gravity mesh (painting, Poisson, CIC forces).
     cosmology : nyx_pm.Cosmology
         Background cosmology; its Omega_m is the *total* matter, CDM + FDM.
     fdm : nyx_pm.FuzzyDarkMatter
@@ -108,7 +140,17 @@ class MixedCDMFDMIntegrator:
     quantum_cfl : float
         Safety factor of the quantum time step (see quantum_pressure.quantum_timestep).
     kernel_cells : float
-        Support radius h of the FDM smoothing kernel, in cells (3.5 in the paper).
+        Support radius h of the FDM smoothing kernel, in cells of the *quantum*
+        mesh (3.5 in the paper). With the default quantum mesh this is 3.5 FDM
+        particle spacings, whatever n_mesh is.
+    n_quantum_mesh : int, optional
+        Cells per dimension of the quantum mesh, on which the kernel density
+        and Q live. Default: one cell per FDM particle spacing, i.e.
+        round(N_fdm^(1/3)), fixed when `initialize` sees the FDM particles.
+        Pass n_quantum_mesh=n_mesh to put the quantum pressure on the gravity
+        mesh (the behaviour of nyx_pm v4 and earlier). A warning is issued if
+        the kernel then spans fewer than MIN_KERNEL_PARTICLE_SPACINGS particle
+        spacings.
     threads : int, optional
         Number of CPU threads for all parallel work (numba loops and FFTs).
         Default: all cores (see nyx_pm.set_num_threads).
@@ -118,8 +160,8 @@ class MixedCDMFDMIntegrator:
 
     def __init__(self, box_size, n_mesh, cosmology, fdm, paint_density, cfl=0.5,
                  max_relative_change_a=0.01, quantum_cfl=0.5, kernel_cells=DEFAULT_KERNEL_CELLS,
-                 laplacian="7-point", grid_offset=0.5, threads=None, fftw_planner="FFTW_MEASURE",
-                 verbose=True):
+                 n_quantum_mesh=None, laplacian="7-point", grid_offset=0.5, threads=None,
+                 fftw_planner="FFTW_MEASURE", verbose=True):
         self.box_size = float(box_size)
         self.n_mesh = int(n_mesh)
         self.cell_size = self.box_size / self.n_mesh
@@ -138,8 +180,78 @@ class MixedCDMFDMIntegrator:
             set_num_threads(threads)
         self.gravity_solver = GravitySolver(self.n_mesh, self.box_size, laplacian,
                                             fftw_planner=fftw_planner)
-        self.omega_max_at_a1 = max_quantum_frequency(self.n_mesh, self.box_size,
-                                                     fdm.hbar_over_m, kernel_cells)
+
+        # The quantum mesh. If it is not given, it is fixed by `initialize`
+        # (or the first step) from the number of FDM particles.
+        self.requested_quantum_mesh = None if n_quantum_mesh is None else int(n_quantum_mesh)
+        self.n_quantum_mesh = None
+        self.quantum_cell_size = None
+        self.omega_max_at_a1 = None
+        if self.requested_quantum_mesh is not None:
+            self._set_quantum_mesh(self.requested_quantum_mesh)
+
+    # ------------------------------------------------------------------
+    # The quantum mesh
+    # ------------------------------------------------------------------
+    def _set_quantum_mesh(self, n_quantum_mesh):
+        """Use an n_quantum_mesh^3 mesh for the quantum pressure (and its time step)."""
+        if n_quantum_mesh == self.n_quantum_mesh:
+            return
+        if self.kernel_cells >= n_quantum_mesh / 2:
+            raise ValueError(f"kernel_cells = {self.kernel_cells} does not fit in a quantum mesh "
+                             f"of {n_quantum_mesh} cells (the kernel must be smaller than half the box)")
+        self.n_quantum_mesh = n_quantum_mesh
+        self.quantum_cell_size = self.box_size / n_quantum_mesh
+        # the quantum time step belongs to the quantum operator, i.e. to this mesh
+        self.omega_max_at_a1 = max_quantum_frequency(n_quantum_mesh, self.box_size,
+                                                     self.fdm.hbar_over_m, self.kernel_cells)
+
+    def _choose_quantum_mesh(self, n_fdm_particles):
+        """Fix the quantum mesh for this many FDM particles and check the kernel sampling."""
+        if self.requested_quantum_mesh is not None:
+            n_quantum = self.requested_quantum_mesh
+        elif n_fdm_particles > 0:
+            n_quantum = particles_per_side(n_fdm_particles)
+        else:
+            n_quantum = self.n_mesh                    # no FDM particles: any mesh will do
+        self._set_quantum_mesh(n_quantum)
+
+        spacings = self.kernel_radius_in_particle_spacings(n_fdm_particles)
+        if spacings is not None and spacings < MIN_KERNEL_PARTICLE_SPACINGS:
+            warnings.warn(
+                f"the FDM kernel radius is only {spacings:.2f} FDM particle spacings "
+                f"({self.kernel_cells} cells of a {self.n_quantum_mesh}^3 quantum mesh, "
+                f"{n_fdm_particles} FDM particles). The kernel density will be noisy and the "
+                f"quantum force biased. Use the default n_quantum_mesh, or a kernel of at least "
+                f"{MIN_KERNEL_PARTICLE_SPACINGS} particle spacings.", stacklevel=3)
+
+    def kernel_radius_in_particle_spacings(self, n_fdm_particles):
+        """Kernel radius h divided by the mean FDM particle spacing (None without FDM)."""
+        if n_fdm_particles == 0 or self.n_quantum_mesh is None:
+            return None
+        particle_spacing = self.box_size / n_fdm_particles ** (1.0 / 3.0)
+        return self.kernel_cells * self.quantum_cell_size / particle_spacing
+
+    def describe_meshes(self, n_fdm_particles, a):
+        """A short, human-readable summary of the two meshes and the Jeans-scale resolution."""
+        lines = [f"gravity mesh  {self.n_mesh}^3, cell {self.cell_size:.4g} Mpc"]
+        if self.n_quantum_mesh is not None:
+            h = self.kernel_cells * self.quantum_cell_size
+            spacings = self.kernel_radius_in_particle_spacings(n_fdm_particles)
+            lines.append(f"quantum mesh  {self.n_quantum_mesh}^3, cell {self.quantum_cell_size:.4g} Mpc, "
+                         f"kernel radius {h:.4g} Mpc"
+                         + (f" = {spacings:.2f} FDM particle spacings" if spacings else ""))
+            # The pressure cannot be resolved more finely than either the quantum
+            # cell or the FDM particle spacing, whichever is larger.
+            resolution = self.quantum_cell_size
+            if n_fdm_particles:
+                resolution = max(resolution, self.box_size / n_fdm_particles ** (1.0 / 3.0))
+            k_jeans_now = jeans_wavenumber(a, self.cosmology, self.fdm)
+            k_jeans_today = jeans_wavenumber(1.0, self.cosmology, self.fdm)
+            lines.append(f"k_J * pressure resolution ({resolution:.4g} Mpc) = {k_jeans_now * resolution:.2f} "
+                         f"at a = {a:.4g}, {k_jeans_today * resolution:.2f} at a = 1 "
+                         f"(<~ 0.2 for percent-level FDM power near k_J)")
+        return "\n".join(lines)
 
     # ------------------------------------------------------------------
     # Building blocks
@@ -165,9 +277,11 @@ class MixedCDMFDMIntegrator:
         return g_cdm, g_fdm
 
     def quantum_at_particles(self, fdm_positions, a):
-        """Quantum-pressure acceleration g_Q of the FDM particles (FDM density only)."""
+        """Quantum-pressure acceleration g_Q of the FDM particles (FDM density only, quantum mesh)."""
+        if self.n_quantum_mesh is None:
+            self._choose_quantum_mesh(len(fdm_positions))
         m_fdm = self.particle_mass(self.Omega_fdm, len(fdm_positions))
-        return quantum_acceleration(fdm_positions, m_fdm, self.box_size, self.n_mesh,
+        return quantum_acceleration(fdm_positions, m_fdm, self.box_size, self.n_quantum_mesh,
                                     self.fdm.hbar_over_m, a, self.kernel_cells, self.grid_offset)
 
     def _check_species(self, name, positions, velocities, density, Omega_species):
@@ -200,6 +314,9 @@ class MixedCDMFDMIntegrator:
         fdm_velocities = np.array(fdm_velocities, dtype=np.float64).reshape(-1, 3)
         self._check_species("cdm", cdm_positions, cdm_velocities, cdm_density, self.Omega_cdm)
         self._check_species("fdm", fdm_positions, fdm_velocities, fdm_density, self.Omega_fdm)
+        self._choose_quantum_mesh(len(fdm_positions))
+        if self.verbose:
+            print(self.describe_meshes(len(fdm_positions), a))
 
         g_cdm, g_fdm = self.gravity_at_particles(parallel_add(cdm_density, fdm_density),
                                                  cdm_positions, fdm_positions, a)
@@ -212,7 +329,13 @@ class MixedCDMFDMIntegrator:
     # Time step: Nyx Sec. 3.5 for both species + the quantum time step
     # ------------------------------------------------------------------
     def compute_timestep(self, state, a_stop=None):
-        """dt = min of all constraints. Returns (dt, name of the limiting constraint)."""
+        """dt = min of all constraints. Returns (dt, name of the limiting constraint).
+
+        The particle constraints (Eq. 17 and g dt^2 < dx) use the gravity-mesh
+        cell, the finest scale on which the particles feel forces. The quantum
+        time step uses the highest frequency of the quantum operator, which
+        lives on the quantum mesh.
+        """
         candidates = {}
         if len(state.cdm_positions):
             dt_v, dt_g = timestep_particles(state.cdm_velocities, state.cdm_gravity, state.a,
@@ -225,6 +348,8 @@ class MixedCDMFDMIntegrator:
                                             state.a, self.cell_size, self.cfl)
             candidates["FDM velocity (Eq. 17)"] = dt_v
             candidates["FDM acceleration (gravity + quantum)"] = dt_g
+            if self.n_quantum_mesh is None:
+                self._choose_quantum_mesh(len(state.fdm_positions))
             candidates["quantum dispersion"] = quantum_timestep(state.a, self.omega_max_at_a1,
                                                                 self.quantum_cfl)
         candidates["1% change in a"] = timestep_scale_factor(state.a, self.cosmology,

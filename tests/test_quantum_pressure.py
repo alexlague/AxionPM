@@ -6,6 +6,7 @@ hbar/m = 1.
 """
 
 import numpy as np
+import pytest
 from scipy.integrate import quad
 
 import nyx_pm as pm
@@ -17,9 +18,13 @@ HBAR_OVER_M = 1.0
 CENTRE = BOX / 2
 
 
-def gaussian_blob(sigma, cutoff=3.5):
-    """Particles on the lattice of cell centres, with masses following a Gaussian."""
-    q_1d = np.arange(N) + 0.5
+def gaussian_blob(sigma, cutoff=3.5, lattice_offset=0.5):
+    """Particles on a lattice with masses following a Gaussian.
+
+    lattice_offset=0.5 puts the particles on the mesh points (cell centres),
+    0.0 halfway between them.
+    """
+    q_1d = np.arange(N) + lattice_offset
     qx, qy, qz = np.meshgrid(q_1d, q_1d, q_1d, indexing="ij")
     q = np.stack([qx.ravel(), qy.ravel(), qz.ravel()], axis=1)
     r2 = ((q - CENTRE) ** 2).sum(axis=1)
@@ -58,9 +63,13 @@ def test_force_on_gaussian_matches_analytic():
     assert np.abs(g.sum(axis=0)).max() < 1e-12 * np.abs(g).sum()          # no net force
 
 
-def test_free_wave_packet_spreads_and_conserves_energy():
-    """A free Gaussian packet: sigma(t)^2 = sigma0^2 + (hbar t / (2 m sigma0))^2."""
-    positions, masses = gaussian_blob(4.0)
+@pytest.mark.parametrize("lattice_offset", [0.5, 0.0])
+def test_free_wave_packet_spreads_and_conserves_energy(lattice_offset):
+    """A free Gaussian packet: sigma(t)^2 = sigma0^2 + (hbar t / (2 m sigma0))^2.
+
+    Run with the particles on and between the (quantum-)mesh points.
+    """
+    positions, masses = gaussian_blob(4.0, lattice_offset=lattice_offset)
     velocities = np.zeros_like(positions)
     sigma0 = rms_width(positions, masses)
 
@@ -84,6 +93,42 @@ def test_free_wave_packet_spreads_and_conserves_energy():
 
     assert abs(rms_width(positions, masses) / sigma0 / np.sqrt(2) - 1) < 0.03
     assert abs(total_energy(positions, velocities) / energy_start - 1) < 1e-3
+
+
+def kernel_fourier_transform(k, h):
+    r = np.linspace(0.0, h, 4001)
+    w = np.array([qp.kernel(x, h) for x in r])
+    return np.trapezoid(4 * np.pi * r**2 * w * np.sinc(k * r / np.pi), r)
+
+
+@pytest.mark.parametrize("lattice_offset", [0.0, 0.25, 0.5])
+def test_linear_response_to_plane_wave_for_any_lattice_alignment(lattice_offset):
+    """g_Q of a small plane-wave displacement against the discrete linear prediction.
+
+    For delta = delta0 cos(k x) the force is g_Q = (hbar/m)^2 / 4 * k L(k) W(k)^2 delta0 sin(k x),
+    with L(k) the 7-point Laplacian eigenvalue and W(k) the kernel's Fourier transform
+    (the continuum limit is (hbar/m)^2 k^3 delta0 / 4). Where the lattice sits relative
+    to the quantum-mesh points changes the amplitude by ~2% and adds a sub-percent
+    non-sinusoidal residual (aliasing of the lattice harmonics); both are checked.
+    """
+    from nyx_pm.demo_tools import lagrangian_lattice
+    q = lagrangian_lattice(BOX, N, lattice_offset)
+    for mode in (1, 2, 4):
+        k = 2 * np.pi * mode / BOX
+        delta0 = 1e-3
+        x = q.copy()
+        x[:, 0] = np.mod(q[:, 0] - delta0 / k * np.sin(k * q[:, 0]), BOX)
+        g = qp.quantum_acceleration(x, 1.0, BOX, N, HBAR_OVER_M, 1.0)
+
+        shape = np.sin(k * q[:, 0])
+        amplitude = (g[:, 0] * shape).sum() / (shape**2).sum()
+        dx = BOX / N
+        laplacian = 4 * np.sin(k * dx / 2) ** 2 / dx**2
+        h = qp.DEFAULT_KERNEL_CELLS * dx
+        expected = HBAR_OVER_M**2 / 4 * k * laplacian * kernel_fourier_transform(k, h) ** 2 * delta0
+        residual = np.sqrt(((g[:, 0] - amplitude * shape) ** 2).mean() + 2 * (g[:, 1:] ** 2).mean())
+        assert abs(amplitude / expected - 1) < 0.03
+        assert residual < 0.02 * abs(amplitude)
 
 
 def test_hbar_over_m_units():

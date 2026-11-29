@@ -21,7 +21,8 @@ Module map (paper section -> file):
     integrator.py        CDM-only single-level step and the main loop   (Nyx 3.6)
     fdm.py               FDM parameters, Jeans scale, linear theory     (VN16 II.A, III)
     quantum_pressure.py  kernel density, quantum potential and force    (VN16 Eqs. 5, 9-15, 18)
-    mixed_integrator.py  CDM + FDM single-level step                    (Nyx 3.6 + VN16)
+    mixed_integrator.py  CDM + FDM single-level step; gravity mesh +    (Nyx 3.6 + VN16)
+                         a separate quantum-pressure mesh
     axioncamb.py         run axionCAMB from an ini file, read its transfer functions
     ics_axioncamb.py     1LPT / 2LPT mixed CDM + FDM initial conditions from axionCAMB
     deposit.py           multithreaded particle -> mesh deposits (CIC painter)
