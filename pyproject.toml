@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nyx_pm"
+version = "0.1.0"
+description = "A readable particle-mesh integrator for dark matter following the Nyx single-level algorithm"
+requires-python = ">=3.9"
+dependencies = ["numpy", "scipy", "numba", "pyfftw"]
+
+[project.optional-dependencies]
+examples = ["matplotlib"]
+test = ["pytest"]
+
+[tool.setuptools]
+packages = ["nyx_pm"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

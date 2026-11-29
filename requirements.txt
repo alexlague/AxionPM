@@ -1,0 +1,7 @@
+numpy
+scipy
+numba
+pyfftw
+# examples and tests
+matplotlib
+pytest
