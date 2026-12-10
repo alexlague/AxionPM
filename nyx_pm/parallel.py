@@ -29,12 +29,29 @@ def get_num_threads():
 
 
 def parallel_add(a, b, out=None):
-    """Element-wise a + b using all threads (arrays of any shape). Writes into `out` if given."""
+    """Element-wise a + b using all threads (a and b of the same shape). Writes into `out` if given.
+
+    `out` may be any array of that shape: if it is not a C-contiguous float64
+    array (a transposed view, a slice of a padded buffer, float32, ...) the sum
+    is computed in a scratch array and copied into it, so the result always
+    lands in `out`. (Flattening such an array would give a copy, and the sum
+    would be silently lost.)
+    """
     a = np.ascontiguousarray(a, dtype=np.float64)
     b = np.ascontiguousarray(b, dtype=np.float64)
+    if a.shape != b.shape:
+        raise ValueError(f"parallel_add: shapes {a.shape} and {b.shape} differ")
     if out is None:
         out = np.empty_like(a)
-    _add_flat(a.reshape(-1), b.reshape(-1), out.reshape(-1))
+    elif out.shape != a.shape:
+        raise ValueError(f"parallel_add: out has shape {out.shape}, expected {a.shape}")
+
+    if out.flags.c_contiguous and out.dtype == np.float64:
+        _add_flat(a.reshape(-1), b.reshape(-1), out.reshape(-1))      # reshape is a view here
+    else:
+        scratch = np.empty_like(a)
+        _add_flat(a.reshape(-1), b.reshape(-1), scratch.reshape(-1))
+        out[...] = scratch
     return out
 
 

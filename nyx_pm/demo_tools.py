@@ -17,6 +17,7 @@ from scipy.integrate import quad
 from .cosmology import growth_factor, growth_rate, hubble_rate
 from .deposit import cic_paint          # the multithreaded CIC painter (kept here for old imports)
 from .fdm import linear_transfer_at
+from .ics_axioncamb import nyquist_planes
 from .units import critical_density
 
 
@@ -137,8 +138,7 @@ def _linear_density_modes(box_size, n, cosmo, sigma8, n_s, seed):
     power[k2 > 0] = normalisation * _bbks_power_spectrum(k_mag[k2 > 0], cosmo, n_s)
     delta_k = white_noise_k * np.sqrt(power * n**3 / volume)
 
-    k_nyquist = np.pi * n / box_size
-    delta_k[(np.abs(kx) >= k_nyquist) | (np.abs(ky) >= k_nyquist) | (kz >= k_nyquist)] = 0.0
+    delta_k[np.broadcast_to(nyquist_planes(n), delta_k.shape)] = 0.0   # exact, integer-based
     return delta_k, (kx, ky, kz)
 
 
@@ -259,7 +259,9 @@ def power_spectrum(density, box_size):
     k_mag = np.sqrt(kx**2 + ky**2 + kz**2)
 
     # rfft stores only kz >= 0: modes with 0 < kz < k_Nyquist stand for two modes
-    weight = np.where((kz > 0) & (kz < np.pi * n / box_size), 2.0, 1.0)
+    # (decided on the integer mode number m_z, so the Nyquist plane is never miscounted)
+    mz = np.arange(n // 2 + 1)[None, None, :]
+    weight = np.broadcast_to(np.where((mz > 0) & (2 * mz < n), 2.0, 1.0), k_mag.shape)
 
     k_fund = 2 * np.pi / box_size
     bin_index = np.rint(k_mag / k_fund).astype(int).ravel()

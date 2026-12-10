@@ -88,12 +88,19 @@ def test_kick_and_drift_are_bit_identical_to_numpy():
     assert np.all((edge >= 0) & (edge < BOX))
 
 
-def test_timestep_reductions_match_numpy():
+@pytest.mark.parametrize("acceleration_limit, a_factor", [("comoving", 0.5), ("nyx", 1.0)])
+def test_timestep_reductions_match_numpy(acceleration_limit, a_factor):
+    """Both forms of the acceleration limit: a sqrt(dx/|g|) (default) and Nyx's sqrt(dx/|g|), a = 0.5."""
     u = RNG.normal(0, 500, POSITIONS.shape)
     g = RNG.normal(0, 1e4, POSITIONS.shape)
-    dt_v, dt_g = pm.timestep_particles(u, g, 0.5, BOX / N)
+    dt_v, dt_g = pm.timestep_particles(u, g, 0.5, BOX / N, acceleration_limit=acceleration_limit)
     assert dt_v == 0.5 * 0.5 * (BOX / N) / np.abs(u).max()
-    assert np.isclose(dt_g, np.sqrt((BOX / N) / np.linalg.norm(g, axis=1).max()), rtol=1e-15)
+    assert np.isclose(dt_g, a_factor * np.sqrt((BOX / N) / np.linalg.norm(g, axis=1).max()), rtol=1e-15)
+
+
+def test_unknown_acceleration_limit_is_rejected():
+    with pytest.raises(ValueError, match="acceleration_limit"):
+        pm.timestep_particles(np.zeros((1, 3)), np.ones((1, 3)), 0.5, 1.0, acceleration_limit="paper")
 
 
 def test_poisson_solver_paths_agree():

@@ -36,8 +36,8 @@ from .gravity import GravitySolver
 from .interpolation import interpolate_to_particles
 from .parallel import set_num_threads
 from .particles import drift, kick
-from .timestep import choose_timestep
-from .units import TIME_UNIT_IN_GYR
+from .timestep import check_acceleration_limit, choose_timestep
+from .units import TIME_UNIT_IN_GYR, critical_density
 
 
 @dataclass
@@ -79,11 +79,17 @@ class NyxSingleLevelIntegrator:
     paint_density : callable
         paint_density(positions) -> comoving density mesh (n_mesh^3, M_sun/Mpc^3).
         Called once per step (Step 4). It must use the same grid convention as
-        `grid_offset` (cell-centred CIC by default, as in Nyx).
+        `grid_offset` (cell-centred CIC by default, as in Nyx), and particle
+        mass Omega_m rho_crit box_size^3 / N: `initialize` checks that the mean
+        density is Omega_m rho_crit to 1% and stops otherwise.
     cfl : float
         sigma_CFL,dm of Eq. (17); 0.5 is the Nyx default.
     max_relative_change_a : float
         Maximum fractional change of a per step (0.01 in Nyx).
+    acceleration_limit : {"comoving", "nyx"}
+        Form of the acceleration time-step constraint (timestep.py):
+        "comoving" (default) dt <= a sqrt(dx/|g|), which bounds the comoving
+        displacement; "nyx" dt <= sqrt(dx/|g|), as in the paper and Nyx's code.
     laplacian : {"7-point", "spectral"}
         Discretisation of the Laplacian (see gravity.py). "7-point" matches Nyx.
     grid_offset : float
@@ -99,7 +105,9 @@ class NyxSingleLevelIntegrator:
 
     def __init__(self, box_size, n_mesh, cosmology, paint_density, cfl=0.5,
                  max_relative_change_a=0.01, laplacian="7-point", grid_offset=0.5,
-                 threads=None, fftw_planner="FFTW_MEASURE", verbose=True):
+                 threads=None, fftw_planner="FFTW_MEASURE", verbose=True,
+                 acceleration_limit="comoving"):
+        check_acceleration_limit(acceleration_limit)
         self.box_size = float(box_size)
         self.n_mesh = int(n_mesh)
         self.cell_size = self.box_size / self.n_mesh
@@ -107,6 +115,7 @@ class NyxSingleLevelIntegrator:
         self.paint_density = paint_density
         self.cfl = cfl
         self.max_relative_change_a = max_relative_change_a
+        self.acceleration_limit = acceleration_limit
         self.grid_offset = grid_offset
         self.verbose = verbose
         if threads is not None:
@@ -122,6 +131,24 @@ class NyxSingleLevelIntegrator:
         g_mesh = self.gravity_solver.acceleration_mesh(density, a)
         return interpolate_to_particles(g_mesh, positions, self.box_size, self.grid_offset)
 
+    def _check_density_normalisation(self, density, n_particles):
+        """The mean painted density must be Omega_m rho_crit (to 1%).
+
+        The Poisson source is rho - mean(rho), so a painter with the wrong
+        particle mass does not shift the mean away: it silently rescales G for
+        the whole run. (CIC conserves mass, so checking once is enough as long
+        as the painter does not change.)
+        """
+        expected_mean = self.cosmology.Omega_m * critical_density(self.cosmology.h)
+        mean = float(np.mean(density))
+        if not np.isclose(mean, expected_mean, rtol=1e-2, atol=0.0):
+            raise ValueError(
+                f"the mean density is {mean:.4e} M_sun/Mpc^3 but Omega_m * rho_crit = "
+                f"{expected_mean:.4e} (ratio {mean / expected_mean:.4g}). Paint with particle mass "
+                f"Omega_m * rho_crit * box_size^3 / N = {expected_mean * self.box_size**3 / n_particles:.4e} "
+                f"M_sun (demo_tools.particle_mass_for), or convert counts with pm.counts_to_density."
+            )
+
     def initialize(self, positions, velocities, density, a):
         """Create the starting state: Step 1 of the very first step (g^0 from rho^0)."""
         positions = np.array(positions, dtype=np.float64)
@@ -130,6 +157,7 @@ class NyxSingleLevelIntegrator:
             raise ValueError("positions and velocities must both have shape (n_particles, 3)")
         if positions.min() < 0 or positions.max() >= self.box_size:
             raise ValueError("positions must lie inside [0, box_size)")
+        self._check_density_normalisation(density, len(positions))
 
         gravity = self.gravity_at_particles(density, positions, a)
         return SimulationState(positions, velocities, gravity, a=float(a),
@@ -138,7 +166,8 @@ class NyxSingleLevelIntegrator:
     def compute_timestep(self, state, a_stop=None):
         """Sec. 3.5: dt = min(dt_dm, dt_a). Returns (dt, name of limiting constraint)."""
         return choose_timestep(state.velocities, state.gravity, state.a, self.cell_size,
-                               self.cosmology, self.cfl, self.max_relative_change_a, a_stop)
+                               self.cosmology, self.cfl, self.max_relative_change_a, a_stop,
+                               self.acceleration_limit)
 
     # ------------------------------------------------------------------
     # One step of the single-level algorithm (Sec. 3.6)

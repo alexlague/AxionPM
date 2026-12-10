@@ -138,3 +138,39 @@ def test_hbar_over_m_units():
     # Hu, Barkana & Gruzinov (2000): k_J = 66.5 a^(1/4) (Omega_m h^2 / 0.12)^(1/4) (m / 1e-22 eV)^(1/2)
     expected = 66.5 * (0.3 * 0.49 / 0.12) ** 0.25
     assert abs(pm.jeans_wavenumber(1.0, cosmo, fdm) / expected - 1) < 0.01
+
+
+def test_force_stays_accurate_far_into_a_low_density_tail():
+    """Gaussian density sampled down to ~1e-12 of its peak: g_Q must stay close to the exact
+    (hbar/m)^2 r / (4 sigma_eff^4) everywhere. A relative density floor (Q forced to zero below
+    1e-12 max rho, as in an earlier version) broke the exact-gradient structure there: median
+    error ~400% at 7-8 sigma, against ~9% without it."""
+    box, sigma, h = 72.0, 4.0, qp.DEFAULT_KERNEL_CELLS      # faces at 9 sigma, cells of size 1
+    n = int(box)
+    q_1d = np.arange(n) + 0.5
+    q = np.stack(np.meshgrid(q_1d, q_1d, q_1d, indexing="ij"), -1).reshape(-1, 3)
+    radius = np.linalg.norm(q - box / 2, axis=1)
+    masses = np.exp(-radius**2 / (2 * sigma**2))
+    # the kernel adds its own variance, so the smoothed density is a Gaussian of sigma_eff
+    sigma_eff2 = sigma**2 + quad(lambda r: r**4 * 4 * np.pi * qp.kernel(r, h), 0, h)[0] / 3
+    rho = qp.kernel_density(q, masses, box, n, h)
+    g = qp.quantum_force_at_particles(qp.quantum_potential(rho, 1.0, HBAR_OVER_M, 1.0), q, box, h)
+    exact = HBAR_OVER_M**2 * (q - box / 2) / (4 * sigma_eff2**2)
+    error = np.linalg.norm(g - exact, axis=1) / np.linalg.norm(exact, axis=1)
+    core, tail = (radius >= sigma) & (radius < 6 * sigma), (radius >= 7 * sigma) & (radius < 8 * sigma)
+    assert rho[tuple((q[tail].astype(int)).T)].max() < 1e-10 * rho.max()   # really a 1e-12-ish tail
+    assert np.median(error[core]) < 0.05
+    assert np.median(error[tail]) < 0.2 and error[tail].max() < 0.3
+
+
+def test_particles_per_kernel():
+    """One particle per quantum cell gives (4/3) pi kappa^3 per kernel; a lone particle about 32/3."""
+    q_1d = np.arange(N) + 0.5
+    lattice = np.stack(np.meshgrid(q_1d, q_1d, q_1d, indexing="ij"), -1).reshape(-1, 3) + 0.25
+    rho = qp.kernel_density(lattice, 1.0, BOX, N)
+    n_k = pm.particles_per_kernel(rho, lattice, 1.0, BOX)
+    assert np.allclose(n_k, 4 / 3 * np.pi * qp.DEFAULT_KERNEL_CELLS**3, rtol=0.02)
+
+    lone = np.array([[CENTRE + 0.3, CENTRE - 0.2, CENTRE + 0.1]])
+    n_lone = pm.particles_per_kernel(qp.kernel_density(lone, 1.0, BOX, N), lone, 1.0, BOX)
+    assert 7.0 < n_lone[0] <= 32 / 3

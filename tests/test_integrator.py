@@ -1,6 +1,7 @@
 """End-to-end tests of the single-level algorithm (Sec. 3.6) with Zel'dovich pancakes."""
 
 import numpy as np
+import pytest
 
 import nyx_pm as pm
 from nyx_pm.demo_tools import make_painter, particle_mass_for, zeldovich_pancake
@@ -55,3 +56,15 @@ def test_nonlinear_pancake_close_to_exact_solution():
     assert np.sqrt(np.mean(x_err**2)) / max_disp < 0.05
     assert np.abs(state.velocities[:, 0] - u_exact[:, 0]).max() / np.abs(u_exact[:, 0]).max() < 0.12
     assert np.abs(state.positions[:, 1:] - q[:, 1:]).max() == 0.0      # no spurious transverse motion
+
+
+def test_wrong_particle_mass_is_rejected():
+    """The Poisson source is rho - mean(rho): a wrong particle mass would silently rescale G."""
+    n = 16
+    x, u, _ = zeldovich_pancake(A_START, BOX, n, COSMO, a_cross=1.0)
+    right_mass = particle_mass_for(COSMO, BOX, n**3)
+    sim = pm.NyxSingleLevelIntegrator(BOX, n, COSMO, make_painter(BOX, n, right_mass), verbose=False)
+    sim.initialize(x, u, make_painter(BOX, n, right_mass)(x), A_START)          # accepted
+    for wrong in (1.0, 0.5 * right_mass, right_mass * BOX**3):                 # unit masses, half, no 1/N
+        with pytest.raises(ValueError, match="mean density"):
+            sim.initialize(x, u, make_painter(BOX, n, wrong)(x), A_START)

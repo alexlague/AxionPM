@@ -55,8 +55,8 @@ from .interpolation import counts_to_density, interpolate_to_particles
 from .mixed_integrator import MixedCDMFDMIntegrator, MixedSimulationState
 from .parallel import get_num_threads, set_num_threads
 from .particles import drift, kick
-from .quantum_pressure import (gradient_energy, kernel_density, quantum_acceleration,
-                               quantum_force_at_particles, quantum_potential)
+from .quantum_pressure import (gradient_energy, kernel_density, particles_per_kernel,
+                               quantum_acceleration, quantum_force_at_particles, quantum_potential)
 from .timestep import choose_timestep, timestep_particles, timestep_scale_factor
 from .units import G_NEWTON, HUBBLE_100, TIME_UNIT_IN_GYR, critical_density, hbar_over_mass
 
@@ -68,7 +68,8 @@ __all__ = [
     "timestep_scale_factor", "G_NEWTON", "HUBBLE_100", "TIME_UNIT_IN_GYR", "critical_density",
     "hbar_over_mass", "FuzzyDarkMatter", "jeans_wavenumber", "evolve_linear_modes",
     "linear_transfer_at", "MixedCDMFDMIntegrator", "MixedSimulationState", "gradient_energy",
-    "kernel_density", "quantum_acceleration", "quantum_force_at_particles", "quantum_potential",
+    "kernel_density", "particles_per_kernel", "quantum_acceleration", "quantum_force_at_particles",
+    "quantum_potential",
     "cic_paint", "set_num_threads", "get_num_threads",
     "run_axioncamb", "axioncamb_ics", "AxionCAMBInitialConditions",
 ]

@@ -9,11 +9,30 @@ dt_dm  -- particles must not move farther than a (fraction of a) cell, Eq. (17):
 
     dt_dm = sigma_CFL,dm * min_i [ a dx / max_j |u_j . e_i| ]      (sigma = 0.5 default)
 
-          plus, for cold starts with large accelerations, g_i dt_dm^2 < dx,
-          i.e. dt_dm <= sqrt(dx / max_i |g_i|).  (Nyx evaluates |g| in the
-          particle's cell; we use the value interpolated to the particle.)
+          plus, for cold starts with large accelerations, a limit on how far the
+          acceleration alone moves a particle in one step (see below).
+          (Nyx evaluates |g| in the particle's cell; we use the value
+          interpolated to the particle.)
 
 dt_a   -- the scale factor must not change by more than 1% in one step (Sec. 3.1).
+
+The acceleration limit (`acceleration_limit`)
+---------------------------------------------
+The paper (and Nyx's code, NyxParticleContainer::estTimestep) require
+g dt^2 < dx, i.e. dt <= sqrt(dx / |g|), with no factor of a. But with
+d(a u)/dt = g and dx/dt = u / a, a particle starting from rest moves a
+*comoving* distance  (1/2) (g / a^2) dt^2  in one step. The velocity limit of
+Eq. (17) does carry its a (a dx / |u|); the acceleration limit should too:
+
+    "comoving" (default):  (g / a^2) dt^2 < dx   ->  dt <= a sqrt(dx / |g|)
+    "nyx"               :   g dt^2       < dx   ->  dt <=   sqrt(dx / |g|)
+
+The two agree at a = 1. Earlier, the "nyx" form is looser by 1/a (a factor
+50 in dt at z = 49), so it hardly ever acts in the cold-start regime it is
+meant for. The "comoving" form caps the displacement due to the acceleration
+at half a cell per step, the same bound sigma = 0.5 puts on the velocity.
+In ordinary runs neither form sets dt (the 1% change in a does), so results
+are unchanged; pass acceleration_limit="nyx" to reproduce Nyx exactly.
 """
 
 import numpy as np
@@ -22,8 +41,24 @@ from numba import njit, prange
 from .cosmology import advance_scale_factor, hubble_rate, time_between
 
 
-def timestep_particles(u, g, a, cell_size, cfl=0.5):
-    """dt_dm from Eq. (17) and the acceleration constraint. Returns (dt_velocity, dt_acceleration)."""
+ACCELERATION_LIMITS = ("comoving", "nyx")
+ACCELERATION_LIMIT_LABELS = {"comoving": "(g/a^2) dt^2 < dx", "nyx": "g dt^2 < dx"}
+
+
+def check_acceleration_limit(acceleration_limit):
+    """Raise a ValueError unless `acceleration_limit` is one of ACCELERATION_LIMITS."""
+    if acceleration_limit not in ACCELERATION_LIMITS:
+        raise ValueError(f"acceleration_limit must be one of {ACCELERATION_LIMITS}, "
+                         f"not {acceleration_limit!r}")
+
+
+def timestep_particles(u, g, a, cell_size, cfl=0.5, acceleration_limit="comoving"):
+    """dt_dm from Eq. (17) and the acceleration constraint. Returns (dt_velocity, dt_acceleration).
+
+    acceleration_limit : "comoving" (default) for dt <= a sqrt(dx / |g|), or
+        "nyx" for the paper's dt <= sqrt(dx / |g|). See the module docstring.
+    """
+    check_acceleration_limit(acceleration_limit)
     max_velocity_component = largest_component(u)        # max over particles j and directions i
     if max_velocity_component > 0:
         dt_velocity = cfl * a * cell_size / max_velocity_component
@@ -33,6 +68,8 @@ def timestep_particles(u, g, a, cell_size, cfl=0.5):
     max_acceleration = largest_norm(g)                   # max_i |g_i|
     if max_acceleration > 0:
         dt_acceleration = np.sqrt(cell_size / max_acceleration)
+        if acceleration_limit == "comoving":
+            dt_acceleration *= a                         # comoving displacement (g/a^2) dt^2 < dx
     else:
         dt_acceleration = np.inf
 
@@ -76,11 +113,14 @@ def timestep_scale_factor(a, cosmo, max_relative_change=0.01):
     raise RuntimeError("timestep_scale_factor did not converge")
 
 
-def choose_timestep(u, g, a, cell_size, cosmo, cfl=0.5, max_relative_change_a=0.01, a_stop=None):
+def choose_timestep(u, g, a, cell_size, cosmo, cfl=0.5, max_relative_change_a=0.01, a_stop=None,
+                    acceleration_limit="comoving"):
     """Eq. (18) for dark matter only: dt = min(dt_dm, dt_a).
 
     If `a_stop` is given (an output time or the end of the run), dt is shortened
     so the step ends exactly at a_stop instead of overshooting it.
+    `acceleration_limit` chooses the form of the acceleration constraint
+    ("comoving" or "nyx", see the module docstring).
 
     Returns
     -------
@@ -89,10 +129,10 @@ def choose_timestep(u, g, a, cell_size, cosmo, cfl=0.5, max_relative_change_a=0.
     limiter : str
         Which constraint set dt (handy for understanding a run).
     """
-    dt_velocity, dt_acceleration = timestep_particles(u, g, a, cell_size, cfl)
+    dt_velocity, dt_acceleration = timestep_particles(u, g, a, cell_size, cfl, acceleration_limit)
     candidates = {
         "particle velocity (Eq. 17)": dt_velocity,
-        "particle acceleration (g dt^2 < dx)": dt_acceleration,
+        f"particle acceleration ({ACCELERATION_LIMIT_LABELS[acceleration_limit]})": dt_acceleration,
         "1% change in a": timestep_scale_factor(a, cosmo, max_relative_change_a),
     }
     if a_stop is not None:

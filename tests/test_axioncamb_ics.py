@@ -99,12 +99,27 @@ def test_second_order_potential_for_crossed_waves():
     assert np.allclose(phi2, expected[:, :, None], atol=1e-12 * np.abs(expected).max())
 
 
-@pytest.mark.parametrize("n_particles, n_mesh", [(32, 32), (16, 32), (64, 32)])
-def test_lattice_stays_off_mesh_points(n_particles, n_mesh):
+@pytest.mark.parametrize("grid_offset", [0.5, 0.0, 0.3])
+@pytest.mark.parametrize("n_particles, n_mesh", [(32, 32), (16, 32), (64, 32), (32, 48), (48, 64)])
+def test_lattice_stays_as_far_as_possible_from_mesh_points(n_particles, n_mesh, grid_offset):
+    """For mesh points at (j + grid_offset) dx and n_mesh/n = p/q in lowest terms, the best
+    possible distance is 1/(2q) cells; the lattice must reach it for any grid_offset."""
     box = 10.0
-    q = ics_module._lattice(box, n_particles, n_mesh, avoid_mesh_points=True)
-    cells = q / (box / n_mesh) - 0.5                                     # mesh points at integers
-    assert np.abs(cells - np.round(cells)).min() > 0.1
+    q = ics_module._lattice(box, n_particles, n_mesh, True, grid_offset=grid_offset)
+    cells = q / (box / n_mesh) - grid_offset                             # mesh points at integers
+    best = 1 / (2 * (n_particles // np.gcd(n_particles, n_mesh)))
+    assert np.abs(cells - np.round(cells)).min() == pytest.approx(best, abs=1e-9)
+
+
+def test_lattice_default_is_unchanged_and_fdm_avoids_quantum_mesh():
+    # cell-centred meshes and n dividing n_mesh: the lattice starts at the cell corners, as before
+    for n, n_mesh in [(32, 32), (32, 64), (16, 64)]:
+        assert ics_module._lattice_offset(n, n_mesh, 0.5) == 0.0
+    # mesh points at j dx, 2 gravity cells per particle: shifts 0.25 and 0.75 both sit midway between
+    # gravity-mesh points; 0.25 is also off the quantum-mesh points (one cell per particle)
+    offset = ics_module._lattice_offset(32, 64, 0.0, n_quantum_mesh=32)
+    assert offset == 0.25
+    assert ics_module._distance_to_mesh_points(32, offset, 32, 0.0) == pytest.approx(0.25)
 
 
 def test_restricting_modes_keeps_the_large_scale_field():

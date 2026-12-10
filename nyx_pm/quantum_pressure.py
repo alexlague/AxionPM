@@ -199,30 +199,28 @@ def quantum_potential(rho_kernel, cell_size, hbar_over_m, a):
     """Q_n = -(hbar/m)^2 / (2 a^2) * [Laplacian sqrt(rho)]_n / sqrt(rho_n), in (km/s)^2.
 
     The Laplacian is the standard 7-point stencil (periodic). Q is set to zero
-    where the kernel density vanishes (no FDM particle within h). Those mesh
-    points never contribute to the force anyway, because grad W is zero there
-    for every particle. Note that Q does not depend on the normalisation of
-    rho, so the simulation-particle mass drops out.
+    only where the kernel density is exactly zero (no FDM particle within h),
+    to avoid 0/0. Those mesh points never contribute to the force anyway,
+    because grad W is zero there for every particle, so the force stays the
+    exact gradient of K_rho. Note that Q does not depend on the normalisation
+    of rho, so the simulation-particle mass drops out.
+
+    There is deliberately no relative density floor. An earlier version also
+    zeroed Q where rho < 1e-12 max(rho); a cell with Q forced to zero next to
+    cells with finite Q breaks the exact-gradient property. On a Gaussian
+    density sampled down to 1e-40 of its peak, that floor made the force at
+    7 sigma wrong by a median 256%; without it the error is 3%, and Q stays
+    accurate to a few per cent down to 1e-8 of the peak. A small rho in a
+    cell at the edge of a particle's kernel does not produce a large force:
+    Q there grows like (1 - r/h)^(-3/2) but grad W falls like (1 - r/h)^2.
     """
     rho_kernel = np.ascontiguousarray(rho_kernel, dtype=np.float64)
     coefficient = -(hbar_over_m**2) / (2.0 * a**2)
-    density_floor = 1e-12 * _parallel_max(rho_kernel)        # avoid 0/0 in empty cells
-    return _quantum_potential(rho_kernel, cell_size, coefficient, density_floor)
+    return _quantum_potential(rho_kernel, cell_size, coefficient)
 
 
 @njit(parallel=True, cache=True)
-def _parallel_max(field):
-    n0, n1, n2 = field.shape
-    largest = -np.inf
-    for i in prange(n0):
-        for j in range(n1):
-            for k in range(n2):
-                largest = max(largest, field[i, j, k])
-    return largest
-
-
-@njit(parallel=True, cache=True)
-def _quantum_potential(rho, cell_size, coefficient, density_floor):
+def _quantum_potential(rho, cell_size, coefficient):
     n0, n1, n2 = rho.shape
     sqrt_rho = np.empty_like(rho)
     for i in prange(n0):
@@ -236,7 +234,7 @@ def _quantum_potential(rho, cell_size, coefficient, density_floor):
         for j in range(n1):
             jp, jm = (j + 1) % n1, (j - 1) % n1
             for k in range(n2):
-                if rho[i, j, k] > density_floor:
+                if rho[i, j, k] > 0.0:                 # exactly empty cells only: avoids 0/0
                     kp, km = (k + 1) % n2, (k - 1) % n2
                     neighbours = (sqrt_rho[ip, j, k] + sqrt_rho[im, j, k]
                                   + sqrt_rho[i, jp, k] + sqrt_rho[i, jm, k]
@@ -318,6 +316,26 @@ def quantum_acceleration(positions, particle_mass, box_size, n_mesh, hbar_over_m
 # =============================================================================
 # Diagnostics and time step
 # =============================================================================
+def particles_per_kernel(rho_kernel, positions, mean_particle_mass, box_size,
+                         kernel_cells=DEFAULT_KERNEL_CELLS, grid_offset=0.5):
+    """Kernel density at each particle, in particles of the mean mass per kernel volume.
+
+    N_k = rho_kernel(q_i) * (4/3) pi h^3 / m_mean, with rho interpolated (CIC)
+    to the particle. It measures how well the quantum potential is sampled
+    there: the noise in g_Q from particle discreteness grows like 1/sqrt(N_k).
+    A particle alone contributes about 32/3 ~ 10.7 to its own N_k (less after
+    interpolation), so N_k of order 10-20 means the particle has essentially
+    no neighbours within its kernel. With the defaults (h = 3.5 quantum cells,
+    one quantum cell per particle), N_k = (4/3) pi 3.5^3 ~ 180 at mean density.
+    """
+    from .interpolation import interpolate_to_particles     # local import: no module cycle
+    positions = np.ascontiguousarray(positions, dtype=np.float64).reshape(-1, 3)
+    rho = np.ascontiguousarray(rho_kernel, dtype=np.float64)[None]
+    rho_at_particles = interpolate_to_particles(rho, positions, box_size, grid_offset)[:, 0]
+    h = kernel_cells * box_size / rho_kernel.shape[0]
+    return rho_at_particles * (4.0 / 3.0 * np.pi * h**3) / mean_particle_mass
+
+
 def gradient_energy(rho_kernel, cell_size, hbar_over_m, a=1.0):
     """Discrete quantum energy K_rho (see module docstring) in M_sun (km/s)^2.
 

@@ -72,15 +72,30 @@ from .integrator import evolve_until
 from .interpolation import interpolate_to_particles
 from .parallel import parallel_add, set_num_threads
 from .particles import drift, kick
-from .quantum_pressure import (DEFAULT_KERNEL_CELLS, max_quantum_frequency, quantum_acceleration,
-                               quantum_timestep)
-from .timestep import timestep_particles, timestep_scale_factor
+from .quantum_pressure import (DEFAULT_KERNEL_CELLS, kernel_density, max_quantum_frequency,
+                               particles_per_kernel, quantum_acceleration, quantum_timestep)
+from .timestep import check_acceleration_limit, timestep_particles, timestep_scale_factor
 from .units import critical_density
 
 # Below this kernel radius, in FDM particle spacings, the kernel density gets
 # noisy enough to bias the quantum force. The paper uses 3.5 (and 4 for its
 # soliton tests); at 1.75 we measured FDM growth suppressed on all scales.
 MIN_KERNEL_PARTICLE_SPACINGS = 3.0
+
+
+def _as_particle_array(values, what):
+    """A float64 copy of `values` with shape (n, 3); an empty input becomes a (0, 3) array.
+
+    The shape is checked *before* anything is reshaped: reshape(-1, 3) would
+    silently turn a transposed (3, n) array into n garbage particles.
+    """
+    array = np.array(values, dtype=np.float64)
+    if array.size == 0:
+        return array.reshape(0, 3)                      # an absent species: [], (0,), (0, 3), ...
+    if array.ndim != 2 or array.shape[1] != 3:
+        raise ValueError(f"{what} must have shape (n_particles, 3), got {array.shape}"
+                         + (" (transposed?)" if array.ndim == 2 and array.shape[0] == 3 else ""))
+    return array
 
 
 def particles_per_side(n_particles):
@@ -154,14 +169,17 @@ class MixedCDMFDMIntegrator:
     threads : int, optional
         Number of CPU threads for all parallel work (numba loops and FFTs).
         Default: all cores (see nyx_pm.set_num_threads).
-    laplacian, grid_offset, fftw_planner, verbose
-        As in NyxSingleLevelIntegrator.
+    laplacian, grid_offset, fftw_planner, verbose, acceleration_limit
+        As in NyxSingleLevelIntegrator. The acceleration limit applies to each
+        species' total acceleration (gravity, plus quantum pressure for FDM).
     """
 
     def __init__(self, box_size, n_mesh, cosmology, fdm, paint_density, cfl=0.5,
                  max_relative_change_a=0.01, quantum_cfl=0.5, kernel_cells=DEFAULT_KERNEL_CELLS,
                  n_quantum_mesh=None, laplacian="7-point", grid_offset=0.5, threads=None,
-                 fftw_planner="FFTW_MEASURE", verbose=True):
+                 fftw_planner="FFTW_MEASURE", verbose=True, acceleration_limit="comoving"):
+        check_acceleration_limit(acceleration_limit)
+        self.acceleration_limit = acceleration_limit
         self.box_size = float(box_size)
         self.n_mesh = int(n_mesh)
         self.cell_size = self.box_size / self.n_mesh
@@ -266,8 +284,16 @@ class MixedCDMFDMIntegrator:
         """rho_cdm + rho_fdm, each painted with its own particle mass (the 'proper weights')."""
         m_cdm = self.particle_mass(self.Omega_cdm, len(cdm_positions))
         m_fdm = self.particle_mass(self.Omega_fdm, len(fdm_positions))
-        rho_total = self.paint_density(cdm_positions, m_cdm)
-        return parallel_add(rho_total, self.paint_density(fdm_positions, m_fdm), out=rho_total)
+        # Own copy of the CDM density before painting the FDM: a painter that
+        # returns its internal buffer (or a view of one) would otherwise have
+        # rho_cdm overwritten by the second call. The copy is C-contiguous
+        # float64, so the in-place sum below needs no further copies.
+        rho_total = np.array(self.paint_density(cdm_positions, m_cdm), dtype=np.float64, order="C")
+        rho_fdm = self.paint_density(fdm_positions, m_fdm)
+        if np.shape(rho_fdm) != rho_total.shape:
+            raise ValueError(f"the painter returned a {np.shape(rho_fdm)} mesh for the FDM but "
+                             f"{rho_total.shape} for the CDM")
+        return parallel_add(rho_total, rho_fdm, out=rho_total)
 
     def gravity_at_particles(self, total_density, cdm_positions, fdm_positions, a):
         """One Poisson solve for the total density; g interpolated to both species."""
@@ -283,6 +309,26 @@ class MixedCDMFDMIntegrator:
         m_fdm = self.particle_mass(self.Omega_fdm, len(fdm_positions))
         return quantum_acceleration(fdm_positions, m_fdm, self.box_size, self.n_quantum_mesh,
                                     self.fdm.hbar_over_m, a, self.kernel_cells, self.grid_offset)
+
+    def fdm_particles_per_kernel(self, state):
+        """How well the quantum potential is sampled at each FDM particle (diagnostic).
+
+        Returns N_k for every FDM particle: the kernel density there in units of
+        one particle of the mean FDM mass per kernel volume (see
+        quantum_pressure.particles_per_kernel). It is about 180 at mean density
+        with the default kernel, and about 10 for a particle with no neighbours
+        within h. The particle-discreteness noise in g_Q grows like 1/sqrt(N_k);
+        in the 20 Mpc, 32^3 + 32^3 test box even the emptiest FDM particle at
+        z = 0 had N_k = 20 (1% below 32). Costs one kernel deposit.
+        """
+        positions = state.fdm_positions
+        if len(positions) == 0:
+            return np.zeros(0)
+        m_fdm = self.particle_mass(self.Omega_fdm, len(positions))
+        rho = kernel_density(positions, m_fdm, self.box_size, self.n_quantum_mesh,
+                             self.kernel_cells, self.grid_offset)
+        return particles_per_kernel(rho, positions, m_fdm, self.box_size, self.kernel_cells,
+                                    self.grid_offset)
 
     def _check_species(self, name, positions, velocities, density, Omega_species):
         """Validate one species' input arrays and that its density carries weight Omega."""
@@ -308,10 +354,10 @@ class MixedCDMFDMIntegrator:
         species (M_sun/Mpc^3); their means must equal Omega_cdm rho_crit and
         Omega_fdm rho_crit. Pass empty (0, 3) arrays for a species that is absent.
         """
-        cdm_positions = np.array(cdm_positions, dtype=np.float64).reshape(-1, 3)
-        cdm_velocities = np.array(cdm_velocities, dtype=np.float64).reshape(-1, 3)
-        fdm_positions = np.array(fdm_positions, dtype=np.float64).reshape(-1, 3)
-        fdm_velocities = np.array(fdm_velocities, dtype=np.float64).reshape(-1, 3)
+        cdm_positions = _as_particle_array(cdm_positions, "cdm positions")
+        cdm_velocities = _as_particle_array(cdm_velocities, "cdm velocities")
+        fdm_positions = _as_particle_array(fdm_positions, "fdm positions")
+        fdm_velocities = _as_particle_array(fdm_velocities, "fdm velocities")
         self._check_species("cdm", cdm_positions, cdm_velocities, cdm_density, self.Omega_cdm)
         self._check_species("fdm", fdm_positions, fdm_velocities, fdm_density, self.Omega_fdm)
         self._choose_quantum_mesh(len(fdm_positions))
@@ -331,21 +377,21 @@ class MixedCDMFDMIntegrator:
     def compute_timestep(self, state, a_stop=None):
         """dt = min of all constraints. Returns (dt, name of the limiting constraint).
 
-        The particle constraints (Eq. 17 and g dt^2 < dx) use the gravity-mesh
-        cell, the finest scale on which the particles feel forces. The quantum
-        time step uses the highest frequency of the quantum operator, which
-        lives on the quantum mesh.
+        The particle constraints (Eq. 17 and the acceleration limit, see
+        timestep.py) use the gravity-mesh cell, the finest scale on which the
+        particles feel forces. The quantum time step uses the highest frequency
+        of the quantum operator, which lives on the quantum mesh.
         """
         candidates = {}
         if len(state.cdm_positions):
             dt_v, dt_g = timestep_particles(state.cdm_velocities, state.cdm_gravity, state.a,
-                                            self.cell_size, self.cfl)
+                                            self.cell_size, self.cfl, self.acceleration_limit)
             candidates["CDM velocity (Eq. 17)"] = dt_v
             candidates["CDM acceleration"] = dt_g
         if len(state.fdm_positions):
             dt_v, dt_g = timestep_particles(state.fdm_velocities,
                                             parallel_add(state.fdm_gravity, state.fdm_quantum),
-                                            state.a, self.cell_size, self.cfl)
+                                            state.a, self.cell_size, self.cfl, self.acceleration_limit)
             candidates["FDM velocity (Eq. 17)"] = dt_v
             candidates["FDM acceleration (gravity + quantum)"] = dt_g
             if self.n_quantum_mesh is None:

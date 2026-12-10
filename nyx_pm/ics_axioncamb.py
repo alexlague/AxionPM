@@ -43,6 +43,7 @@ Approximations to keep in mind
 * Massive neutrinos (optional) are treated as cold matter after z_start.
 """
 
+import math
 import warnings
 from dataclasses import dataclass, field
 
@@ -85,6 +86,7 @@ class AxionCAMBInitialConditions:
     transfer_at: dict
     diagnostics: dict
     axioncamb_run: object = field(repr=False)
+    grid_offset: float = 0.5        # mesh convention the lattice was placed for: pass it to the integrator
 
     @property
     def z_start(self):
@@ -96,7 +98,8 @@ class AxionCAMBInitialConditions:
 # =============================================================================
 def axioncamb_ics(ini_file, camb_executable, box_size, n_cdm, n_fdm, z_start, n_mesh, lpt_order=2,
                   seed=1, white_noise=None, box_size_unit="Mpc", massive_neutrinos=False,
-                  workdir=None, avoid_mesh_points=True, extra_redshifts=(), verbose=True):
+                  workdir=None, avoid_mesh_points=True, extra_redshifts=(), verbose=True,
+                  grid_offset=0.5, n_quantum_mesh=None):
     """Mixed CDM + FDM initial conditions from an axionCAMB ini file.
 
     Parameters
@@ -113,9 +116,17 @@ def axioncamb_ics(ini_file, camb_executable, box_size, n_cdm, n_fdm, z_start, n_
     massive_neutrinos : False, or True for one massive neutrino of 0.06 eV
         whose mass is carried by the CDM particles.
     workdir : folder for axionCAMB's ini, log and outputs (default: a new folder).
-    avoid_mesh_points : start the lattices off the mesh points (see README).
+    avoid_mesh_points : start the lattices as far as possible from the mesh points
+        (see README).
     extra_redshifts : further redshifts at which to keep axionCAMB's transfer
         functions (in `transfer_at`), e.g. to compare a run with linear theory.
+    grid_offset : where the simulation's mesh points sit, (j + grid_offset) * dx.
+        Must be the integrator's grid_offset (default 0.5, cell centres as in Nyx);
+        it decides where "off the mesh points" is.
+    n_quantum_mesh : cells per side of the integrator's quantum mesh, if you set it
+        there; default n_fdm, the integrator's default. Among the FDM lattice shifts
+        that are best for the gravity mesh, the one farthest from quantum-mesh
+        points is taken.
 
     Returns
     -------
@@ -123,6 +134,8 @@ def axioncamb_ics(ini_file, camb_executable, box_size, n_cdm, n_fdm, z_start, n_
     """
     if lpt_order not in (1, 2):
         raise ValueError("lpt_order must be 1 or 2")
+    if not 0.0 <= grid_offset < 1.0:
+        raise ValueError(f"grid_offset must be in [0, 1), not {grid_offset}")
     if min(n_cdm, n_fdm) < 2:
         raise ValueError("both species need particles")
 
@@ -165,10 +178,18 @@ def axioncamb_ics(ini_file, camb_executable, box_size, n_cdm, n_fdm, z_start, n_
 
     particles = {}
     deformation = {}
+    lattice = {}
     for species, n_species in (("cold", n_cdm), ("fdm", n_fdm)):
         psi, dpsi = _species_displacements(species, noise_k, n_max, n_species, box_size, linear, camb,
                                            second_order, d2_over_d1_squared, f2)
-        q = _lattice(box_size, n_species, n_mesh, avoid_mesh_points)
+        n_quantum = (n_quantum_mesh or n_fdm) if species == "fdm" else None
+        offset = _lattice_offset(n_species, n_mesh, grid_offset, n_quantum) if avoid_mesh_points else 0.0
+        lattice[species] = dict(
+            offset=offset,
+            gravity_distance=_distance_to_mesh_points(n_species, offset, n_mesh, grid_offset),
+            quantum_distance=(None if n_quantum is None
+                              else _distance_to_mesh_points(n_species, offset, n_quantum, grid_offset)))
+        q = _lattice(box_size, n_species, n_mesh, avoid_mesh_points, grid_offset, n_quantum)
         positions = np.mod(q + psi, box_size)
         positions[positions >= box_size] = 0.0
         particles[species] = (positions, aH * dpsi)
@@ -185,7 +206,19 @@ def axioncamb_ics(ini_file, camb_executable, box_size, n_cdm, n_fdm, z_start, n_
         sigma8_cold_z0=_sigma8(run.transfer[0.0], camb, include_axions=False),
         neutrino_mass_eV=run.neutrino_mass_eV,
         axioncamb_changes=run.notes,
+        grid_offset=grid_offset,
+        lattice_offset_cdm=lattice["cold"]["offset"],
+        lattice_offset_fdm=lattice["fdm"]["offset"],
+        lattice_distance_to_gravity_mesh_cdm=lattice["cold"]["gravity_distance"],
+        lattice_distance_to_gravity_mesh_fdm=lattice["fdm"]["gravity_distance"],
+        lattice_distance_to_quantum_mesh_fdm=lattice["fdm"]["quantum_distance"],
     )
+    if avoid_mesh_points:
+        for name, key in (("CDM", "cold"), ("FDM", "fdm")):
+            if lattice[key]["gravity_distance"] < 0.1:
+                warnings.warn(f"the {name} lattice can only start {lattice[key]['gravity_distance']:.3f} "
+                              f"cells from the gravity-mesh points: make n_mesh a multiple of the "
+                              f"particles per side")
     for name, value in (("CDM", deformation["cold"]), ("FDM", deformation["fdm"])):
         if value >= 1.0:
             warnings.warn(f"{name} shell crossing already at z_start (largest deformation eigenvalue "
@@ -196,7 +229,7 @@ def axioncamb_ics(ini_file, camb_executable, box_size, n_cdm, n_fdm, z_start, n_
         fdm_positions=particles["fdm"][0], fdm_velocities=particles["fdm"][1],
         a_start=a_start, box_size=box_size, cosmology=sim_cosmo, fdm=sim_fdm, lpt_order=lpt_order,
         linear=linear, transfer_at={z: run.transfer[z] for z in run.redshifts if z not in stencil_z},
-        diagnostics=diagnostics, axioncamb_run=run,
+        diagnostics=diagnostics, axioncamb_run=run, grid_offset=grid_offset,
     )
     if verbose:
         _print_summary(ics)
@@ -287,6 +320,22 @@ def _wavevectors(n, box_size):
     return k_full[:, None, None], k_full[None, :, None], k_half[None, None, :]
 
 
+def nyquist_planes(n):
+    """Boolean mask (numpy rfftn layout, broadcastable) of the Nyquist planes of an n^3 grid.
+
+    Built from integer mode numbers, so it is exact: comparing wavenumbers in
+    1/Mpc with pi n / L can miss the planes by one rounding error for some box
+    sizes (e.g. L = 85.7142857 Mpc, n = 48). For odd n there is no Nyquist plane.
+    """
+    m_full = np.arange(n)
+    m_full[m_full >= (n + 1) // 2] -= n                 # fftfreq order: 0, 1, ..., -2, -1
+    m_half = np.arange(n // 2 + 1)
+    on_x = 2 * np.abs(m_full)[:, None, None] == n
+    on_y = 2 * np.abs(m_full)[None, :, None] == n
+    on_z = 2 * m_half[None, None, :] == n
+    return on_x | on_y | on_z
+
+
 def _restrict_modes(field_k, n_from, n_to, scale):
     """Fourier modes of a grid of n_from^3 points that also exist on a grid of n_to^3 points.
 
@@ -319,8 +368,7 @@ def _linear_modes(noise_k, n, box_size, k_table, transfer, camb):
     amplitude = np.sqrt(2 * np.pi**2 * camb.primordial_power(k) / k**3 * n**3 / box_size**3)
     modes = noise_k * amplitude * delta_per_curvature
     modes[0, 0, 0] = 0.0
-    nyquist = np.pi * n / box_size
-    modes[(np.abs(kx) >= nyquist) | (np.abs(ky) >= nyquist) | (kz >= nyquist)] = 0.0
+    modes[np.broadcast_to(nyquist_planes(n), modes.shape)] = 0.0
     return modes
 
 
@@ -402,22 +450,48 @@ def _species_displacements(species, noise_k, n_max, n, box_size, linear, camb, s
 # =============================================================================
 # Lattice, diagnostics
 # =============================================================================
-def _lattice(box_size, n, n_mesh, avoid_mesh_points):
+def _distance_to_mesh_points(n, offset, n_mesh, grid_offset):
+    """Smallest distance (in cells of an n_mesh mesh) from the 1D lattice (i + offset) box/n
+    to the mesh points (j + grid_offset) box/n_mesh."""
+    cells = (np.arange(n) + offset) * n_mesh / n - grid_offset
+    return float(np.abs(cells - np.round(cells)).min())
+
+
+def _lattice_offset(n, n_mesh, grid_offset=0.5, n_quantum_mesh=None):
+    """Lattice shift (in particle spacings, in [0, 1)) that keeps particles farthest from mesh points.
+
+    Mesh points sit at (j + grid_offset) box/n_mesh. With n_mesh/n = p/q in lowest
+    terms, the lattice falls on q equally spaced positions per cell, so the best
+    possible distance to the nearest gravity-mesh point is 1/(2q) cells; the shifts
+    that achieve it are o = (grid_offset + 1/(2q) + k/q) n/n_mesh. Among those, the one
+    farthest from the quantum-mesh points (same grid_offset) is taken, if a quantum
+    mesh is given, and then the smallest. With grid_offset = 0.5 and n dividing
+    n_mesh this is o = 0, the lattice at the cell corners.
+    """
+    q = n // math.gcd(n, n_mesh)
+    shift_step = n / (q * n_mesh)                       # changing o by this moves the lattice 1/q cell
+    base = (grid_offset + 0.5 / q) * n / n_mesh
+    candidates = sorted({round((base + k * shift_step) % 1.0, 12) % 1.0
+                         for k in range(int(round(1.0 / shift_step)) + 1)})
+
+    def quantum_distance(offset):
+        if n_quantum_mesh is None:
+            return 0.0
+        return round(_distance_to_mesh_points(n, offset, n_quantum_mesh, grid_offset), 9)
+
+    return max(candidates, key=lambda offset: (quantum_distance(offset), -offset))
+
+
+def _lattice(box_size, n, n_mesh, avoid_mesh_points, grid_offset=0.5, n_quantum_mesh=None):
     """Unperturbed positions, index order matching the displacement grids.
 
-    Mesh points of the simulation sit at (j + 1/2) box/n_mesh. Starting the
-    lattice at the cell corners (offset 0) keeps every particle off them when
-    n divides n_mesh; otherwise a quarter-cell shift is tried.
+    With avoid_mesh_points the lattice is shifted as far as possible from the
+    simulation's mesh points (j + grid_offset) box/n_mesh (see _lattice_offset):
+    cloud-in-cell has a kink there, which leaks power to small scales when
+    particles start on it. Otherwise it starts at offset 0.
     """
-    spacing = box_size / n
-    mesh_spacing = box_size / n_mesh
-    for offset in ((0.0, 0.25) if avoid_mesh_points else (0.0,)):
-        q_1d = (np.arange(n) + offset) * spacing
-        distance = np.abs(((q_1d / mesh_spacing - 0.5) + 0.5) % 1.0 - 0.5)   # to nearest mesh point
-        if not avoid_mesh_points or distance.min() > 1e-6:
-            break
-    else:
-        warnings.warn("could not place the lattice off all mesh points")
+    offset = _lattice_offset(n, n_mesh, grid_offset, n_quantum_mesh) if avoid_mesh_points else 0.0
+    q_1d = (np.arange(n) + offset) * (box_size / n)
     qx, qy, qz = np.meshgrid(q_1d, q_1d, q_1d, indexing="ij")
     return np.stack([qx.ravel(), qy.ravel(), qz.ravel()], axis=1)
 
@@ -492,3 +566,8 @@ def _print_summary(ics):
           f"FDM {d['max_deformation_eigenvalue_fdm']:.3f} (shell crossing at 1)")
     print(f"  radiation/matter at z_start: {d['radiation_to_matter_at_z_start']:.3f} "
           f"(not in nyx_pm's expansion)")
+    quantum = d["lattice_distance_to_quantum_mesh_fdm"]
+    print(f"  lattices for grid_offset = {d['grid_offset']:g}: nearest gravity-mesh point "
+          f"{d['lattice_distance_to_gravity_mesh_cdm']:.3f} (CDM) / "
+          f"{d['lattice_distance_to_gravity_mesh_fdm']:.3f} (FDM) cells away"
+          + (f", nearest quantum-mesh point {quantum:.3f} cells" if quantum is not None else ""))

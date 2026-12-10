@@ -35,6 +35,9 @@ pip install matplotlib pytest                 # examples and tests
 
 or, from this folder, `pip install -e ".[examples,test]"`.
 
+NumPy 2.0 or later is needed (the code uses `np.trapezoid`), with a numba release that
+supports it; `pyproject.toml` does not pin these versions yet.
+
 Optional, for initial conditions from axionCAMB: build axionCAMB
 (`git clone https://github.com/dgrin1/axionCAMB && cd axionCAMB && make camb`, with gfortran).
 To include its tests, run them with `NYX_PM_AXIONCAMB=/path/to/axionCAMB/camb python -m pytest`.
@@ -96,6 +99,18 @@ Code units are the Nyx units: **Mpc, km/s, M_sun**, so time is in Mpc/(km/s) ≈
 H₀ = 100 h. If your painter returns particle counts per cell, convert with
 `pm.counts_to_density(counts, particle_mass, box_size / n_mesh)`.
 
+The density must carry all the matter: particle mass Ω_m ρ_crit L³/N
+(`demo_tools.particle_mass_for`). `initialize` checks that the mean of `rho` is Ω_m ρ_crit to
+1% and stops otherwise, with the mass to use in the message. This matters because the
+Poisson source is ρ − mean(ρ): a wrong particle mass would not shift the mean away, it would
+silently rescale G for the whole run.
+
+Positions and velocities must really have shape (N, 3): a transposed (3, N) array, or a
+flat array of 3N numbers, is rejected rather than reshaped (the code cannot tell xyz-interleaved
+from x-then-y-then-z order). Your painter may return any (n, n, n) array: a fresh array, a
+view (e.g. a slice of a padded FFT buffer), float32, or the same internal buffer on every
+call. nyx_pm copies what it needs to keep.
+
 **Grid convention.** The force interpolation must use the same mesh convention as your
 painter, otherwise particles feel a force from themselves. By default mesh value `i` sits at
 the cell centre `(i + 0.5) Δx` (Nyx/BoxLib). If your painter puts mesh values on the cell
@@ -116,7 +131,7 @@ Each step of Sec. 3.6, with the paper's equations:
 
 | Paper | What happens | Code |
 |---|---|---|
-| Sec. 3.5, Eqs. 17–18 | Δt = min(Δt_dm, Δt_a): particles move < σ·Δx (σ = 0.5), g Δt² < Δx, a changes < 1% | `timestep.choose_timestep` |
+| Sec. 3.5, Eqs. 17–18 | Δt = min(Δt_dm, Δt_a): particles move < σ·Δx (σ = 0.5), (g/a²) Δt² < Δx (the paper writes g Δt² < Δx; see [Differences from Nyx](#differences-from-nyx-and-why)), a changes < 1% | `timestep.choose_timestep` |
 | Sec. 3.1, Eq. 1 | advance a with m RK2 sub-steps, doubling m until converged to 1e-8; a^{n+1/2} = (a^n + a^{n+1})/2 | `cosmology.advance_scale_factor` |
 | Step 1 | g^n from ρ^n — reused from the end of the previous step, as the paper allows | `SimulationState.gravity` |
 | Step 2 | advance gas | *skipped* |
@@ -184,12 +199,16 @@ pressure resolution (the larger of the quantum cell and the FDM particle spacing
 `state` is a `MixedSimulationState` with `cdm_positions`, `cdm_velocities`, `cdm_gravity`,
 `fdm_positions`, `fdm_velocities`, `fdm_gravity`, `fdm_quantum` (−∇Q at the FDM particles),
 `a`, `time` and `step`. The two species may have different numbers of particles. For a
-pure-FDM run (Ω_fdm = Ω_m, as in the paper), pass empty `(0, 3)` arrays for the CDM.
+pure-FDM run (Ω_fdm = Ω_m, as in the paper), pass empty arrays for the CDM (`np.zeros((0, 3))`;
+`[]` works too). Non-empty inputs must have shape (N, 3), as above.
 
 **Proper weights.** Every step the Poisson source is `paint(x_cdm, m_cdm) + paint(x_fdm,
 m_fdm)`, with the particle masses above, so each species carries its own Ω. `initialize`
 checks that the mean densities you pass equal Ω_cdm ρ_crit and Ω_fdm ρ_crit (to 1%). If they
-do not, it stops with an explanation rather than silently running the wrong cosmology.
+do not, it stops with an explanation rather than silently running the wrong cosmology. The
+CDM density is copied before the FDM is painted, so a painter that returns its own internal
+buffer (or a non-contiguous view of one) still gives the correct sum; the two meshes must
+have the same shape.
 
 ### The step
 
@@ -250,7 +269,8 @@ sim = pm.MixedCDMFDMIntegrator(box_size, n_mesh, cosmo, fdm, paint, n_quantum_me
   (one particle per cell: +0.5%; two meshes: +0.65%), and the rms quantum
   force was 1.7× (z = 10) to 7× (z = 1) larger than in the correct runs. The integrator warns when the kernel spans fewer than 3 particle
   spacings (`MIN_KERNEL_PARTICLE_SPACINGS`).
-- **Time steps.** The particle limits (Eq. 17 and gΔt² < Δx) use the gravity cell, the
+- **Time steps.** The particle limits (Eq. 17 and (g/a²)Δt² < Δx, with g including −∇Q for
+  the FDM) use the gravity cell, the
   finest scale on which the particles feel forces. The quantum time step uses ω_max of the
   quantum operator, i.e. of the quantum mesh.
 - **Why it is consistent.** Each force stays exact on its own mesh: the quantum force is
@@ -293,9 +313,11 @@ Things to keep in mind:
   neighbourhood). For a perturbed lattice the alignment matters a little: the linear quantum
   force on a plane wave is ~2% stronger with particles between quantum-mesh points
   (`lattice_offset=0.0`) than on them (0.5), with a sub-percent non-sinusoidal residual. That
-  is small next to the kernel's own smoothing (4% at kΔx_Q = 0.2). `axioncamb_ics` and
-  `mixed_gaussian_random_field_ics` start between mesh points, which also keeps the
+  is small next to the kernel's own smoothing (4% at kΔx_Q = 0.2).
+  `mixed_gaussian_random_field_ics` starts between mesh points, which also keeps the
   particles off the gravity-mesh points when n_mesh is a multiple of the particles per side.
+  `axioncamb_ics` keeps the lattice as far as possible from the gravity-mesh points first,
+  and from the quantum-mesh points second, for any `grid_offset` (step 8 below).
 - **Pressure resolution is fixed.** The quantum mesh does not refine in halos. That was
   already so with one mesh. It matters only if the de Broglie wavelength inside halos
   approaches the particle spacing.
@@ -316,8 +338,19 @@ Things to keep in mind:
   frequency the discrete, kernel-smoothed operator supports (`max_quantum_frequency`). We
   measured blow-up at ω_max Δt ≈ 1.4 without it. In typical cosmological set-ups this
   constraint is not the one that sets Δt.
-- **Empty cells.** Q is set to 0 where no FDM particle is within h. Those cells cannot affect
-  any particle anyway, because ∇W vanishes there.
+- **Empty and low-density cells.** Q is set to 0 only where the kernel density is exactly 0,
+  i.e. no FDM particle is within h, to avoid 0/0. Those cells cannot affect any particle
+  anyway, because ∇W vanishes there, so the force stays the exact gradient of K_ρ. There is
+  deliberately **no relative density floor**.
+  - An earlier version also zeroed Q where ρ < 10⁻¹² max ρ. A cell forced to Q = 0 next to
+    cells with finite Q breaks the exact-gradient property. On a Gaussian density sampled to
+    10⁻⁴⁰ of its peak, that floor made the force at 7σ wrong by a median 256%; without it the
+    error is 3%.
+  - Without the floor, Q on a well-sampled Gaussian stays accurate to 1–4% down to 10⁻⁸ of
+    the peak.
+  - Small ρ at the edge of a lone particle's kernel does not give a large force: on the mesh,
+    Q there grows like (1 − r/h)^(−3/2) but ∇W falls like (1 − r/h)². In ordinary runs the
+    floor was never triggered: a mixed run to z = 0 is unchanged to 10⁻¹³ Mpc.
 
 ### Resolution: what the method can and cannot do
 
@@ -331,6 +364,21 @@ Things to keep in mind:
   accounts for most of that. For percent-level FDM power near the Jeans scale, aim for
   **k_J Δx_Q ≲ 0.2** at the redshifts you care about. With k_J from z = 10 to 0, that means an
   FDM particle spacing ≲ 0.1–0.17 Mpc for 10⁻²⁵ eV and ≲ 0.3–0.5 Mpc for 10⁻²⁶ eV.
+- **Sampling of the quantum potential.** The noise that particle discreteness puts into g_Q
+  grows like 1/√N_k, where N_k is the number of FDM particles within the kernel radius h.
+  With the defaults (h = 3.5 quantum cells, one cell per particle), N_k ≈ 180 at mean density.
+  A particle with no neighbours within h scores about 10 from its own kernel. Check your run
+  with `sim.fdm_particles_per_kernel(state)`, which returns N_k for every FDM particle (or
+  `pm.particles_per_kernel` on your own kernel density). In the 20 Mpc, 32³ + 32³ test box,
+  sampling stays good even in voids:
+  - At z = 0 the emptiest FDM particle still had N_k = 20 (1% of particles below 32).
+  - The quantum force on the sparsest particles was a median 1.4% of their gravity, no larger
+    than elsewhere.
+  - The quantum force never set the time step: all 397 steps were set by the change in a.
+
+  Low N_k arises if you make the kernel small relative to the particle spacing (the integrator
+  warns below 3 particle spacings), or for isolated FDM objects. More particles per kernel is
+  the remedy; a density floor would only weaken the physical pressure.
 - **Particles starting on mesh points.** With one particle per cell sitting exactly on a mesh
   point (Nyx/MUSIC-style ICs), cloud-in-cell responds to a small displacement differently
   depending on its sign. That leaks a little large-scale power to small scales. It is
@@ -374,6 +422,11 @@ state = sim.initialize(ics.cdm_positions, ics.cdm_velocities, ics.fdm_positions,
 `ics.cosmology` and `ics.fdm` are built from your ini file, so the simulation and the initial
 conditions always agree. `examples/axioncamb_ics_comparison.py` is a complete run.
 
+The lattice is placed relative to the integrator's mesh points. If your integrator uses
+`grid_offset` other than 0.5 (cell centres, the default) or a non-default `n_quantum_mesh`,
+pass the same values to `axioncamb_ics(..., grid_offset=..., n_quantum_mesh=...)`.
+`ics.grid_offset` records the convention the lattice was placed for.
+
 ### What you provide
 
 - **Your axionCAMB ini file.** It supplies the cosmology, the axion mass and density (`omaxh2`,
@@ -414,7 +467,10 @@ mass and fraction, so it is not equivalent to A_s.
    per-species rates must reproduce it; measured agreement is 7×10⁻⁴.
 5. **Random field.** One white-noise field for both species (adiabatic), with axionCAMB's
    amplitude convention P_s(k) = 2π² k T_s² A_s (k/k_pivot)^(n_s−1+…). If the species have
-   different particle numbers, the smaller grid gets the same large-scale modes.
+   different particle numbers, the smaller grid gets the same large-scale modes. The Nyquist
+   planes are set to zero, so the displacement field is real and δ = −∇·ψ holds for every
+   mode. They are found from integer mode numbers, which is exact for any box size
+   (`ics_axioncamb.nyquist_planes`; `demo_tools`' toy ICs use the same mask).
 6. **First order:** ψ_s = F⁻¹[i k δ_s/k²] and u_s = aH·F⁻¹[i k δ_s′/k²], where δ′ = dδ/dln a.
    Each species thus keeps its own scale-dependent growth rate. At z = 50 for 10⁻²⁵ eV and
    20% FDM, the cold rate drops from 0.99 on large scales to 0.885 on small scales, while the
@@ -424,8 +480,23 @@ mass and fraction, so it is not equivalent to A_s.
    f₂ = 2Ω_m(a)^(6/11)); for FDM the same displacement multiplied by
    R(k) = T_fdm/T_cold. That is the exact version of the paper's fitted filter L(k), and its
    velocity uses f₂R + dR/dln a, including the filter's time dependence.
-8. **Lattice** placed off the simulation's mesh points (see "Particles starting on mesh
-   points" above).
+8. **Lattice** placed as far as possible from the simulation's mesh points (see "Particles
+   starting on mesh points" above). Mesh points sit at (j + `grid_offset`) Δx. With
+   n_mesh/n = p/q in lowest terms, the lattice falls on q equally spaced positions per cell,
+   so the best possible distance is 1/(2q) cells:
+   - ½ cell when n divides n_mesh;
+   - ¼ cell for 32 particles on a 48³ mesh.
+
+   The shift that reaches it is computed exactly, for any `grid_offset`. Where several shifts
+   tie, the FDM lattice takes the one farthest from the quantum-mesh points.
+   - With the defaults and n dividing n_mesh, the lattice is the same as before: it starts at
+     the cell corners.
+   - An earlier version checked only against cell-centred points. With `grid_offset=0.0` it
+     started every particle exactly on a mesh point, and for some uneven ratios it reached
+     only half the best distance.
+
+   The distances reached are in `ics.diagnostics` and in the printed summary. A warning is
+   issued if they are below 0.1 cell.
 9. **Diagnostics** (`ics.diagnostics`, printed by default):
    - the growth-rate check;
    - how many FDM modes used the quasi-static rate;
@@ -505,8 +576,25 @@ force, not of the initial conditions. For nyx_pm, therefore, **start late (z ≈
   exactly with FFTs (pyfftw), dividing by the stencil's eigenvalue
   −(4/Δx²) Σ sin²(kᵢΔx/2). This is what a multigrid solve converges to, only faster.
   `laplacian="spectral"` switches to the continuum −1/k² for comparison.
-- **Acceleration constraint.** Nyx evaluates |g| in the particle's cell for the g Δt² < Δx
-  condition; nyx_pm uses g interpolated to the particle, which is already available.
+- **Acceleration constraint.** The paper, and Nyx's code (`NyxParticleContainer::estTimestep`),
+  require g Δt² < Δx, i.e. Δt ≤ √(Δx/|g|), with no factor of a. But since d(a u)/dt = g and
+  dx/dt = u/a, a particle starting from rest moves a *comoving* distance ½ (g/a²) Δt² in one
+  step, and the velocity limit of Eq. 17 does carry its a (a Δx/|u|). nyx_pm therefore uses
+  (g/a²) Δt² < Δx, i.e. **Δt ≤ a √(Δx/|g|)**, which caps the displacement due to the
+  acceleration at half a cell per step, the same bound σ = 0.5 puts on the velocity. The two
+  forms agree at a = 1. Earlier, Nyx's form is looser by 1/a (50× in Δt at z = 49), so it
+  hardly ever acts in the cold-start regime it is meant for.
+  - In ordinary runs neither form sets Δt (the 1% change in a does), and results are
+    bit-identical: we checked the pancake, a 3D CDM run from z = 50 to 0 and a mixed
+    CDM + FDM run.
+  - It matters for cold, clustered starts with a relaxed a-limit. Example: z = 0 positions
+    restarted at rest at a = 0.05 with `max_relative_change_a=0.5`. With Nyx's form the first
+    step moved particles 5.2 cells; with the comoving form it moved them 0.44 cells.
+  - `acceleration_limit="nyx"` (on both integrators and `choose_timestep`) restores Nyx's
+    form exactly.
+
+  Nyx also evaluates |g| in the particle's cell; nyx_pm uses g interpolated to the particle,
+  which is already available.
 - **Landing on outputs.** Steps are shortened so they end exactly at requested output
   scale factors (Nyx has equivalent logic).
 - **Expansion.** Eq. 1 of the paper has matter and Λ only (no curvature, no radiation);
@@ -534,6 +622,11 @@ For the FDM / mixed code (`tests/test_quantum_pressure.py`, `tests/test_mixed_in
 - **Kernel**: normalised to 1; the deposit conserves mass to 1e-4.
 - **Force on a Gaussian blob** (a = 1, no gravity): matches the analytic −∇Q =
   (ħ/m)² x / 4σ⁴ to < 3%, and the net force vanishes.
+- **Low-density tail**: on a Gaussian sampled out to 9σ, the force at 7–8σ, where ρ is about
+  10⁻¹² of the peak, matches the analytic one to a median < 20% (measured 9%), and within 1–6σ
+  to < 5%. The test fails with the old relative density floor, which gave about 400% there.
+- **Particles per kernel**: 4/3 π κ³ for one particle per quantum cell (to 2%), and about
+  32/3 for a lone particle.
 - **Free wave packet**: the width grows as σ(t)² = σ₀² + (ħt/2mσ₀)² to < 3% (measured 1.1%),
   and K_v + K_ρ is conserved to < 1e-3 (measured 2e-5; the paper quotes < 1e-2).
 - **Units**: ħ/m and k_J against Hu, Barkana & Gruzinov (2000).
@@ -542,7 +635,9 @@ For the FDM / mixed code (`tests/test_quantum_pressure.py`, `tests/test_mixed_in
   oscillates (changes sign) as predicted, within 2% of the CDM amplitude.
 - **Heavy-boson limit**: with m = 10⁻¹⁰ eV the mixed run reproduces the CDM-only run step for
   step, to 1e-9 Mpc.
-- **Weights**: densities painted with the wrong particle masses are rejected.
+- **Weights**: densities painted with the wrong particle masses are rejected, by the mixed
+  integrator and, since this version, by the CDM-only one (`tests/test_integrator.py`: unit
+  masses, half the mass, and a mass missing its 1/N are all caught).
 - **Pure FDM** (Ω_fdm = Ω_m, no CDM particles): a plane wave matches linear theory to 3%.
 - **Lattice alignment:** the wave packet (width and energy) is tested with particles on and
   between the mesh points. The linear quantum force on a plane wave matches the discrete
@@ -565,8 +660,11 @@ axionCAMB are skipped unless `NYX_PM_AXIONCAMB` holds the path of the executable
   and the overrides including the neutrino option.
 - **2LPT potential:** exactly zero for a plane wave, and the analytic −(A²/2k²) cos kx cos ky for
   two crossed waves.
-- **Building blocks:** mode transfer between grids of different size, the lattice staying off
-  mesh points, and the closed-form eigenvalue against NumPy.
+- **Building blocks:** mode transfer between grids of different size, the closed-form
+  eigenvalue against NumPy, and the lattice. The lattice reaches the best possible distance
+  1/(2q) from the mesh points for `grid_offset` 0, 0.3 and 0.5 and five mesh-to-particle
+  ratios. It is unchanged for the default cell-centred mesh, and the FDM lattice avoids the
+  quantum mesh where the gravity mesh leaves a choice.
 - **Growth rates** reproduce axionCAMB's column 8 to < 2×10⁻³ (measured 7×10⁻⁴).
 - **Initial power:** P_fdm/P_cold of the particles matches axionCAMB per k-shell to < 3%.
 - **Evolution:** started at z = 50 (A_s/16, 32³ + 32³) and evolved with nyx_pm to z = 30, every
@@ -586,7 +684,8 @@ with a short serial reference written in plain NumPy or Python:
 - Kernel density vs brute force, to 1e-12.
 - Quantum potential bit-identical to the NumPy stencil.
 - Kick, drift and the Δt reductions bit-identical to NumPy, including periodic-wrap edge
-  cases.
+  cases, for both forms of the acceleration limit; an unknown `acceleration_limit` is
+  rejected.
 - Painter, kernel density and quantum force **bit-identical with 1 thread and with all
   threads**.
 
@@ -642,7 +741,8 @@ nyx_pm/
   timestep.py       Δt constraints of Sec. 3.5
   integrator.py     NyxSingleLevelIntegrator (the step and the main loop), SimulationState
   fdm.py            FuzzyDarkMatter parameters, Jeans scale, linear mixed CDM+FDM theory
-  quantum_pressure.py  kernel density, quantum potential, quantum force, K_rho, quantum Δt
+  quantum_pressure.py  kernel density, quantum potential, quantum force, K_rho, quantum Δt,
+                       particles per kernel (sampling diagnostic)
   mixed_integrator.py  MixedCDMFDMIntegrator (gravity mesh + quantum mesh), MixedSimulationState
   axioncamb.py      run axionCAMB from your ini file; read its transfer functions
   ics_axioncamb.py  axioncamb_ics: 1LPT / 2LPT mixed CDM + FDM initial conditions
